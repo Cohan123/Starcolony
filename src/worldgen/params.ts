@@ -15,11 +15,11 @@
 
 export type BiomeName =
   | 'SWAMP' | 'DESERT' | 'FOREST' | 'MOUNTAINS' | 'OCEAN'
-  | 'GLACIER' | 'TUNDRA' | 'GRASSLAND' | 'HILLS';
+  | 'GLACIER' | 'TUNDRA' | 'GRASSLAND' | 'HILLS' | 'LAVA';
 
 export const BIOME_NAMES: BiomeName[] = [
   'SWAMP', 'DESERT', 'FOREST', 'MOUNTAINS', 'OCEAN',
-  'GLACIER', 'TUNDRA', 'GRASSLAND', 'HILLS',
+  'GLACIER', 'TUNDRA', 'GRASSLAND', 'HILLS', 'LAVA',
 ];
 
 /** [min, max, varX, varY] eines Weltgen-Feldes. */
@@ -30,6 +30,8 @@ export type BandCounts = [number, number, number];
 export type RegionCount = [number, number, number];
 
 export interface WorldGenParams {
+  /** Planetentyp aus dem Adapter (s. colony/zones.ts); fehlt = EARTH_LIKE-Verhalten. */
+  planetKind?: string;
   title: string;
   dimX: number;
   dimY: number;
@@ -128,9 +130,9 @@ export interface WorldGenParams {
 function regionCounts(
   swamp: RegionCount, desert: RegionCount, forest: RegionCount,
   mountains: RegionCount, ocean: RegionCount, glacier: RegionCount,
-  tundra: RegionCount, grassland: RegionCount, hills: RegionCount,
+  tundra: RegionCount, grassland: RegionCount, hills: RegionCount, lava: RegionCount,
 ): Record<BiomeName, RegionCount> {
-  return { SWAMP: swamp, DESERT: desert, FOREST: forest, MOUNTAINS: mountains, OCEAN: ocean, GLACIER: glacier, TUNDRA: tundra, GRASSLAND: grassland, HILLS: hills };
+  return { SWAMP: swamp, DESERT: desert, FOREST: forest, MOUNTAINS: mountains, OCEAN: ocean, GLACIER: glacier, TUNDRA: tundra, GRASSLAND: grassland, HILLS: hills, LAVA: lava };
 }
 
 const ONES6 = [1, 1, 1, 1, 1, 1];
@@ -194,7 +196,7 @@ export const POCKET_REGION: WorldGenParams = {
   regionCounts: regionCounts(
     [...ZERO_REGION], [...ZERO_REGION], [...ZERO_REGION],
     [...ZERO_REGION], [...ZERO_REGION], [...ZERO_REGION],
-    [...ZERO_REGION], [...ZERO_REGION], [...ZERO_REGION],
+    [...ZERO_REGION], [...ZERO_REGION], [...ZERO_REGION], [...ZERO_REGION],
   ),
   erosionCycleCount: 250,
   riverMins: [1, 1],
@@ -265,7 +267,7 @@ export const MEDIUM_REGION: WorldGenParams = {
   regionCounts: regionCounts(
     [260, 1, 1], [260, 1, 1], [1040, 3, 3],
     [2080, 2, 2], [2080, 1, 1], [0, 0, 0],
-    [0, 0, 0], [2080, 3, 3], [2080, 3, 3],
+    [0, 0, 0], [2080, 3, 3], [2080, 3, 3], [0, 0, 0],
   ),
   riverMins: [100, 100],
   mountainCaveMin: 25,

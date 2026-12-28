@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import type { LocalMap, LocalTile } from '../src/local/localMap';
 import {
   newColony, placeBuilding, placeRoad, tickColony, dailyBalance,
-  BUILDING_DEFS, HYDRO_FOOD_PER_DAY, foodOf, type ColonyState,
+  BUILDING_DEFS, HYDRO_FOOD_PER_DAY, foodOf, START_FOOD, finishConstruction, type ColonyState,
 } from '../src/colony/simulation';
 
 function syntheticMap(overrides: (t: LocalTile) => Partial<LocalTile> = () => ({})): LocalMap {
@@ -42,26 +42,35 @@ describe('Hydroponik & Nahrung', () => {
 
   it('Verbundene Hydroponik speist die Bevölkerung; isolierte nicht (Badge-Logik)', () => {
     const local = syntheticMap();
-    const c = newColony(); // pop 6, food 30
+    const c = newColony(); // pop 6, food START_FOOD
     expect(placeBuilding(c, local, 'POWER_PLANT', 0, 0).ok).toBe(true);   // 0..3
     expect(placeBuilding(c, local, 'HYDROPONICS', 5, 0).ok).toBe(true);   // 5..7, Lücke x=4
-    // isoliert: Tick -> nur Außenposten-Basis (+1, kein Koloniezentrum) - Verzehr 6
+    finishConstruction(c);
+    // isoliert: Tick -> nur Einführungsration (+6, kein Wohnhaus yet) - Verzehr 6 = ±0
     let rep = tickColony(c, local);
-    expect(rep.foodProduced).toBe(1);
-    expect(foodOf(c)).toBe(25);
+    expect(rep.foodProduced).toBe(6);
+    expect(foodOf(c)).toBe(START_FOOD + 6 - 6);
     // Straße x=4,y=0..0 schließen (berührt beide)
     roadRow(c, local, 0, 4, 4);
     rep = tickColony(c, local);
-    expect(rep.foodProduced).toBe(HYDRO_FOOD_PER_DAY + 1); // Hydro + Außenposten-Basis
-    expect(foodOf(c)).toBe(25 + HYDRO_FOOD_PER_DAY + 1 - 6);
+    expect(rep.foodProduced).toBe(HYDRO_FOOD_PER_DAY + 6); // Hydro + Einführungsration
+    expect(foodOf(c)).toBe(START_FOOD + 6 - 6 + HYDRO_FOOD_PER_DAY + 6 - 6);
   });
 
   it('Hungern: ohne Nahrung Rückgang der Bevölkerung um 1/Tag', () => {
     const local = syntheticMap();
     const c = newColony();
     c.food = 0; c.population = 6;
+    // Fertiges Wohnhaus beendet die Einführungsration -> nur Außenposten-Basis +1 da.
+    expect(placeBuilding(c, local, 'HABITAT', 1, 1).ok).toBe(true);
+    finishConstruction(c);
+    // Tag 1: Notrationierung springt an (Vorrat < Verbrauch) — ausdrücklich noch KEIN Rückgang.
+    const rep1 = tickColony(c, local);
+    expect(rep1.foodEaten).toBe(1); // nur die Außenposten-Basis (+1) ist da, wird aufgegessen
+    expect(rep1.populationDelta).toBe(0);
+    expect(c.population).toBe(6);
+    // Tag 2: weiterhin kritisch und Ration reicht nicht -> Rückgang um 1.
     const rep = tickColony(c, local);
-    expect(rep.foodEaten).toBe(1); // nur die Außenposten-Basis (+1) ist da, wird aufgegessen
     expect(rep.populationDelta).toBe(-1);
     expect(c.population).toBe(5);
   });
@@ -71,6 +80,8 @@ describe('Hydroponik & Nahrung', () => {
     const c = newColony();
     expect(placeBuilding(c, local, 'HABITAT', 1, 1).ok).toBe(true);
     expect(placeBuilding(c, local, 'POWER_PLANT', 2, 0).ok).toBe(true); // berührt Wohnhaus (2,1)~(1,1)
+    expect(placeBuilding(c, local, 'HYDROPONICS', 6, 0).ok).toBe(true); // berührt Kraftwerk: Bilanz 1+6-6=+1 -> Wachstum erlaubt
+    finishConstruction(c);
     c.food = 100;
     let rep = tickColony(c, local);
     expect(rep.populationDelta).toBe(1);
@@ -87,25 +98,26 @@ describe('Hydroponik & Nahrung', () => {
     expect(placeBuilding(c, local, 'POWER_PLANT', 0, 0).ok).toBe(true);
     expect(placeBuilding(c, local, 'MINE', 8, 0).ok).toBe(true);
     expect(placeBuilding(c, local, 'HYDROPONICS', 5, 2).ok).toBe(true); // 5..7, 2..3 (ohne Berührung zum Kraftwerk)
+    finishConstruction(c);
     // verbinden: Mine(8,0) - Kraftwerk(0..3,0): Zeile y=0 x=4..7; Hydro via (5,1)
     roadRow(c, local, 0, 4, 7);
     roadRow(c, local, 1, 5, 5);
     const before = { ore: c.ore, goods: c.goods, food: c.food, tick: c.tick };
     const bal = dailyBalance(c, local, 0, 0);
-    // Erz: Mine 50/25=2 (+) ; keine Fabrik
-    expect(bal.ore).toBe(2);
-    // Nahrung: Hydro 6 + Außenposten-Basis 1 - Essen 7 (Pop 7) = 0
-    expect(bal.food).toBe(0);
+    // Erz: Mine Reichtum 50 -> 3/Tag (40-59-Staffel); keine Fabrik
+    expect(bal.ore).toBe(3);
+    // Nahrung: Hydro 6 + Einführungsration 6 - Essen 7 (Pop 7) = +5 (kein Wohnhaus gebaut)
+    expect(bal.food).toBe(5);
     // Energie: Kraftwerk 12 - Mine 2 - Hydro 2 = +8
     expect(bal.energy).toBe(8);
     // ohne Mutation
     expect({ ore: c.ore, goods: c.goods, food: c.food, tick: c.tick }).toEqual(before);
     // Mit negativem Handelssaldo kippt Erz ins Minus, wenn keine Förderung:
     const bal2 = dailyBalance(c, local, -5, -1);
-    expect(bal2.ore).toBe(-3);
+    expect(bal2.ore).toBe(-2); // 3 Förderung - 5 Handel
     expect(bal2.goods).toBeLessThanOrEqual(-1);
-    // Ohne Hydroponik-Verbindung (Straße weg): nur Basis +1 - Essen 7 = -6
+    // Ohne Hydroponik-Verbindung (Straße weg): nur Einführungsration 6 - Essen 7 = -1
     c.roads = c.roads.filter((r) => !(r.x === 5 && r.y === 1));
-    expect(dailyBalance(c, local, 0, 0).food).toBe(-6);
+    expect(dailyBalance(c, local, 0, 0).food).toBe(-1);
   });
 });

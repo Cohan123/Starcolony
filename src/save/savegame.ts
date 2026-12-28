@@ -12,6 +12,7 @@ import type { LocalMap } from '../local/localMap';
 import { expandLandingTile } from '../local/localMap';
 import { newColony, type ColonyState } from '../colony/simulation';
 import { refreshPlanetNetwork } from '../planet/planetNetwork';
+import type { OrbitalStructure } from '../orbit/orbital';
 
 export interface SerializedWorld {
   params: WorldGenParams;
@@ -53,6 +54,9 @@ export interface GameState {
   world: SerializedWorld | null;
   /** Alle gegründeten Kolonien dieser Welt (persistent, mehrere möglich). */
   colonies: ColonyRecord[];
+  /** Orbitale Infrastruktur je Planet-ID (Experiment, s. orbit/orbital.ts). */
+  orbitalStructures?: Record<number, OrbitalStructure[]>;
+  nextOrbitalId?: number;
   /** Index in `colonies[]` der aktuell geöffneten Kolonie (null = keine). */
   activeColonyIndex: number | null;
   // --- Legacy-Felder (v1-Einkolonien-Spielstände) ---

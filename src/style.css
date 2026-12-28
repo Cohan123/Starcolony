@@ -25,7 +25,7 @@ html, body {
 #topbar {
   display: flex; align-items: center; gap: 16px;
   padding: 8px 14px; background: var(--panel);
-  border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  border-bottom: 1px solid var(--border); flex-wrap: nowrap; overflow: hidden;
 }
 
 .brand { font-weight: 800; letter-spacing: 2px; color: var(--accent); }
@@ -55,20 +55,39 @@ button.primary { background: #7a4a12; border-color: var(--accent); font-weight: 
 
 #stage {
   flex: 1; display: flex; align-items: center; justify-content: center;
-  padding: 12px; min-width: 0;
+  padding: 12px; min-width: 0; position: relative;
 }
 #game-canvas {
   background: #05070d; border: 1px solid var(--border); border-radius: 8px;
-  max-width: 100%; max-height: 100%; width: auto; height: auto;
+  width: 100%; height: auto; max-height: 100%;
   image-rendering: pixelated; cursor: crosshair;
 }
 
+/* 3D-Sonnensystem: HTML-Labels über dem Canvas (Referenz-Prinzip) */
+#system-label-layer {
+  position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 5;
+}
+.system-label {
+  position: absolute; transform: translate(-50%, -100%);
+  display: inline-block; text-align: center; white-space: nowrap;
+  padding: 2px 7px; border-radius: 6px;
+  background: rgba(5, 9, 17, 0.68); border: 1px solid rgba(255,255,255,0.12);
+  color: #edf4ff; font-size: 12px; line-height: 1.25;
+  text-shadow: 0 1px 3px #000; pointer-events: none;
+}
+.system-label .system-label-name { font-weight: 700; display: block; }
+.system-label .system-label-sub { display: none; color: var(--muted); font-size: 11px; }
+.system-label.is-active { border-color: var(--accent); background: rgba(42, 28, 8, 0.88); }
+.system-label.is-hover { border-color: var(--accent2); }
+.system-label.system-star-label { pointer-events: none; }
+.system-label.system-star-label .system-label-name { color: #ffe9a8; }
+
 #sidepanel {
-  width: 330px; flex-shrink: 0; background: var(--panel);
+  width: 272px; flex-shrink: 0; background: var(--panel);
   border-left: 1px solid var(--border); padding: 14px; overflow-y: auto;
 }
 #leftpanel {
-  width: 240px; flex-shrink: 0; background: var(--panel);
+  width: 260px; flex-shrink: 0; background: var(--panel);
   border-right: 1px solid var(--border); padding: 14px; overflow-y: auto;
 }
 #leftpanel h2 { margin: 4px 0 10px; font-size: 17px; color: var(--accent2); }
@@ -119,3 +138,131 @@ input[type="text"] {
 
 .meter { height: 8px; background: #0a0f1c; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
 .meter > div { height: 100%; background: var(--accent2); }
+
+/* Meldungs- & Gebäude-Statusfenster (Modal über der Karte) */
+.modal-overlay {
+  position: fixed; inset: 0; background: rgba(3, 6, 12, 0.72);
+  display: flex; align-items: center; justify-content: center; z-index: 50;
+}
+.modal-box {
+  width: min(560px, 92vw); max-height: 84vh; overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 16px 18px; box-shadow: 0 18px 60px rgba(0, 0, 0, 0.55);
+}
+.modal-head { justify-content: space-between; }
+.modal-head h2 { margin: 0; font-size: 17px; color: var(--accent2); }
+.modal-sub { color: var(--muted); font-size: 13px; font-weight: 400; }
+.modal-desc { color: var(--muted); line-height: 1.45; }
+.modal-ok { color: var(--ok); }
+.modal-reasons { color: var(--err); line-height: 1.5; padding-left: 18px; }
+.notif-item {
+  display: flex; gap: 10px; align-items: flex-start; justify-content: space-between;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--panel2);
+  padding: 10px 12px; margin: 8px 0;
+}
+.notif-item.sev-error { border-color: #7a2b2b; }
+.notif-item.sev-warning { border-color: #8a6414; }
+.notif-item.sev-info { border-color: var(--border); }
+
+/* Kolonieverwaltung: Ressourcen-Diagramme + Baumenü-Kacheln + Tooltip */
+.resbar-row { display: grid; grid-template-columns: 86px 1fr 92px; gap: 8px; align-items: center; margin: 5px 0; }
+.resbar { height: 12px; background: #0a0f1c; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.resbar > div { height: 100%; }
+.resbar-val { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; }
+.build-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); gap: 8px; margin: 8px 0; }
+.build-tile { border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); padding: 8px; text-align: center; }
+.build-tile canvas { image-rendering: pixelated; }
+.build-tile .bt-name { font-weight: 700; margin: 4px 0 2px; }
+.build-tile .bt-stats { color: var(--muted); font-size: 12px; line-height: 1.55; }
+.build-tile .bt-reason { color: var(--err); font-size: 11px; margin-top: 4px; }
+.build-tile button { margin-top: 6px; }
+.build-tile.disabled { opacity: 0.55; }
+#hover-tip {
+  position: fixed; z-index: 80; max-width: 320px; background: #0d1526;
+  border: 1px solid var(--accent2); border-radius: 8px; padding: 10px 12px;
+  color: var(--text); font-size: 13px; line-height: 1.5; white-space: pre-line;
+  pointer-events: none; box-shadow: 0 10px 30px rgba(0,0,0,0.55);
+}
+
+/* Planetenoberfläche: linkes Parzellen-Panel (GUI-Vorlage) */
+.parcel-box { border: 1px solid #6b5518; background: #0a0d12; padding: 10px 12px; margin: 0 0 12px; border-radius: 6px; }
+.parcel-box h3 { margin: 2px 0 6px; font-size: 15px; color: var(--accent); }
+.parcel-geo { border: 1px solid #7a2b2b; background: #0d1117; padding: 10px 12px; margin: 0 0 12px; border-radius: 6px; line-height: 1.55; }
+.parcel-geo .pg-rock { color: #ff8a7a; font-weight: 700; }
+.parcel-geo .pg-class { color: #ffb454; }
+.parcel-geo .pg-aquifer { color: #c084fc; }
+.parcel-geo .pg-flux { color: #e2e8f0; }
+.parcel-tile { border: 1px solid #b91c1c; background: #101827; padding: 10px 12px; border-radius: 6px; }
+.parcel-tile h3 { margin: 2px 0 8px; font-size: 13px; letter-spacing: 0.06em; color: var(--accent2); }
+
+/* Bauplatzansicht (GUI-Vorlage): Kopfleisten-Steuerung, linke Leiste, Bauleiste unten */
+#top-speed { display: flex; gap: 4px; align-items: center; }
+#top-speed button.active { background: #23406e; border-color: var(--accent2); }
+#main.colony-layout #leftpanel { width: 300px; }
+.leftbar-btns { display: flex; flex-direction: column; gap: 10px; padding: 12px; }
+.leftbar-btns button { padding: 15px 10px; font-size: 15px; font-weight: 700; }
+.leftbar-hint { color: var(--muted); padding: 0 12px; line-height: 1.5; }
+.build-dock { position: relative; display: flex; justify-content: center; padding: 6px 0 10px; }
+.build-bar {
+  display: flex; gap: 4px; background: linear-gradient(#2b303c, #171c27); border: 1px solid #6b5a3e;
+  border-radius: 10px; padding: 5px;
+}
+.build-bar button { width: 47px; height: 42px; font-size: 19px; display: flex; align-items: center; justify-content: center; padding: 2px; filter: grayscale(0.85) sepia(0.35); }
+.build-bar button small { font-size: 9px; color: var(--muted); }
+.build-bar button.active { border-color: var(--accent); background: #23406e; }
+.build-bar button:disabled { opacity: 0.35; }
+.build-popup {
+  position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(100% + 6px); z-index: 31;
+  width: min(760px, 94%); max-height: 54%; overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--accent2); border-radius: 10px;
+  padding: 12px 14px; box-shadow: 0 14px 44px rgba(0,0,0,0.55);
+}
+.build-popup-head { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.build-popup-head h3 { margin: 0; color: var(--accent2); font-size: 15px; white-space: nowrap; }
+.build-search { flex: 1; background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
+/* Meldungen ungelesen + Produktionsketten (Hilfe-Fenster) */
+.notif-item { cursor: pointer; }
+.notif-item.unread { border-color: var(--accent); background: #1d2a44; }
+.chain-row { margin: 10px 0; }
+.chain { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-top: 4px; }
+.chain-step { background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; font-size: 12px; }
+.chain-arrow { color: var(--accent2); font-weight: 700; }
+
+/* Bauplatzansicht: Spielfeld bündig zwischen den Leisten (wie Vorlage) */
+#main.colony-layout #stage { padding: 0; }
+#main.colony-layout #game-canvas { border: none; border-radius: 0; }
+
+/* Bauplatz-Layout: linke Leiste | Spielfeld | rechte Leiste, Bauleiste als Grid-Zeile darunter */
+#main.colony-layout {
+  display: grid; grid-template-columns: 300px minmax(0, 1fr) 300px;
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-areas: "left stage right" "left dock dock";
+}
+#main.colony-layout #leftpanel { grid-area: left; width: 300px; }
+#main.colony-layout #stage { grid-area: stage; }
+#main.colony-layout #sidepanel { grid-area: right; width: 300px; }
+#build-dock { grid-area: dock; }
+#sidepanel .kv { font-size: 12.5px; }
+#sidepanel .kv .v { white-space: nowrap; }
+
+/* Kopfleiste einzeilig + Karten-Overlay (Ebene/Zoom) wie in der Vorlage */
+#topbar { flex-wrap: nowrap; }
+#resources { flex-wrap: nowrap; white-space: nowrap; min-width: 0; }
+#top-speed { flex-shrink: 0; }
+#map-controls {
+  position: absolute; top: 8px; right: 8px; z-index: 30;
+  display: flex; flex-direction: column; gap: 4px; align-items: flex-end;
+  background: rgba(13,20,36,0.88); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px;
+}
+#map-controls .row { justify-content: flex-end; }
+#map-controls.hidden { display: none; }
+#three-system-canvas { cursor: grab; }
+#three-system-canvas:active { cursor: grabbing; }
+#main { min-height: 0; }
+#stage { min-height: 0; }
+
+/* Kolonienliste auf der Planetenoberfläche: Text oben, Verwalten/Bauplatz gleich breit darunter */
+.colony-entry { border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); padding: 8px 10px; margin: 8px 0; }
+.colony-entry-text { display: flex; gap: 8px; align-items: flex-start; line-height: 1.45; }
+.colony-entry-btns { display: flex; gap: 6px; margin-top: 8px; }
+.colony-entry-btns button { flex: 1; padding: 8px 6px; }

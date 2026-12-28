@@ -15,7 +15,7 @@
  * `ColonyState.planetNetwork` für den Handels-Tick.
  */
 import type { ColonyState } from '../colony/simulation';
-import { roadList, storageCapacity, routingOf, hasStaffedLogisticsHub, DEFAULT_ROUTING, type RoutingPolicy } from '../colony/simulation';
+import { colonyDisplayName, roadList, storageCapacity, routingOf, hasStaffedLogisticsHub, DEFAULT_ROUTING, type RoutingPolicy } from '../colony/simulation';
 import type { LocalMap } from '../local/localMap';
 import { hashTick } from '../colony/simulation';
 
@@ -53,6 +53,8 @@ export interface PlanetColony {
   routePartners: number[];
   /** Enthält das Koloniezentrum (Hauptstadt des Planeten). */
   isCapital: boolean;
+  /** Anzeigename (benutzerdefiniert oder „Kolonie N“). */
+  name: string;
 }
 
 /** Gibt es auf diesem Planeten bereits ein Koloniezentrum (in irgendeiner Kolonie)? */
@@ -124,6 +126,7 @@ export function refreshPlanetNetwork(colonies: Array<{ local: LocalMap | null; c
       gate,
       routePartners: partners,
       isCapital: entry.colony?.buildings.some((b) => b.type === 'COLONY_CENTER') ?? false,
+      name: entry.colony ? colonyDisplayName(entry.colony, index) : `Kolonie ${index + 1}`,
     });
   });
   for (const c of result) {
@@ -152,26 +155,33 @@ export interface TradeFlow {
   toColony: number;
   ore: number;
   goods: number;
+  food: number;
 }
 
 /**
  * Versorgungs-Handel zwischen allen Tor-Kolonien (vor dem Tick aufrufen):
  * Jeder Tag fließt Erz von Überschuss- zu Mangel-Kolonien und Güter in
  * Gegenrichtung — gedeckelt, deterministisch (Hash aus Tick + Kolonie-Seed).
- * Mengen: Erz bis 4/Tag je Route, Güter bis 3/Tag je Route; nur was Sender
- * hat (Erz ≥ 4 für Versand; Güter-Versand nur bei Bestand > 20).
+ * Mengen: Erz bis 4/Tag je Route, Güter bis 3/Tag je Route, Nahrung bis
+ * 4/Tag je Route (mit besetztem Logistikzentrum jeweils ×2); nur was der
+ * Sender hat (Erz ≥ 4, Güter > 20; Nahrung nur oberhalb eines 5-Tage-
+ * Puffers des eigenen Verbrauchs — die eigene Versorgung wird nie gefährdet).
  * Mutation der ColonyStates inklusive Lager-Deckel.
  */
 export function applyPlanetTrade(
   colonies: ColonyState[], tick: number,
-): { flows: TradeFlow[]; perColonyOre: Map<number, number>; perColonyGoods: Map<number, number> } {
+): { flows: TradeFlow[]; perColonyOre: Map<number, number>; perColonyGoods: Map<number, number>; perColonyFood: Map<number, number> } {
   const flows: TradeFlow[] = [];
   const perOre = new Map<number, number>();
   const perGoods = new Map<number, number>();
+  const perFood = new Map<number, number>();
   const caps = colonies.map((c) => storageCapacity(c));
   // Kapazität je Route: Basis 4 Erz / 3 Güter; BESCHICKTES Logistikzentrum verdoppelt.
   const oreCapOf = (c: ColonyState): number => (hasStaffedLogisticsHub(c) ? 8 : 4);
   const goodsCapOf = (c: ColonyState): number => (hasStaffedLogisticsHub(c) ? 6 : 3);
+  const foodCapOf = (c: ColonyState): number => (hasStaffedLogisticsHub(c) ? 8 : 4);
+  /** Exportierbarer Nahrungsüberschuss: nur oberhalb von 5 Tagen Normalverbrauch (Puffer). */
+  const foodSurplus = (c: ColonyState): number => Math.max(0, Math.floor(c.food) - c.population * 5);
   // Richtlinien gelten nur mit besetztem Logistikzentrum; sonst Defaults (alles an).
   const effRouting = (c: ColonyState): RoutingPolicy =>
     hasStaffedLogisticsHub(c) ? routingOf(c) : DEFAULT_ROUTING;
@@ -203,7 +213,7 @@ export function applyPlanetTrade(
       sender.ore -= amount;
       recv.ore += amount;
       remaining -= amount;
-      flows.push({ fromColony: si, toColony: ri, ore: amount, goods: 0 });
+      flows.push({ fromColony: si, toColony: ri, ore: amount, goods: 0, food: 0 });
       perOre.set(si, (perOre.get(si) ?? 0) - amount);
       perOre.set(ri, (perOre.get(ri) ?? 0) + amount);
     }
@@ -230,12 +240,41 @@ export function applyPlanetTrade(
       remaining -= amount;
       const last = flows[flows.length - 1];
       if (last && last.fromColony === si && last.toColony === ri) last.goods += amount;
-      else flows.push({ fromColony: si, toColony: ri, ore: 0, goods: amount });
+      else flows.push({ fromColony: si, toColony: ri, ore: 0, goods: amount, food: 0 });
       perGoods.set(si, (perGoods.get(si) ?? 0) - amount);
       perGoods.set(ri, (perGoods.get(ri) ?? 0) + amount);
     }
   }
-  return { flows, perColonyOre: perOre, perColonyGoods: perGoods };
+  // --- Nahrung: Überschuss oberhalb 5-Tage-Puffer -> Mangel (< 5 Tage). ---
+  // Sequentielles Abbuchen je Sendung: keine doppelte Reservierung desselben Überschusses.
+  const foodOrder = colonies.map((c, i) => i).sort((a, b) => foodSurplus(colonies[b]) - foodSurplus(colonies[a]));
+  for (const si of foodOrder) {
+    const sender = colonies[si];
+    if (!inNet(sender) || !effRouting(sender).exportFood) continue;
+    let remaining = Math.min(foodCapOf(sender), foodSurplus(sender));
+    if (remaining <= 0) continue;
+    const receivers = colonies
+      .map((c, i) => i)
+      .filter((i) => i !== si && inNet(colonies[i]) && effRouting(colonies[i]).importFood && colonies[i].food < colonies[i].population * 5)
+      .sort((a, b) => colonies[a].food - colonies[b].food);
+    for (const ri of receivers) {
+      if (remaining <= 0) break;
+      const recv = colonies[ri];
+      const room = Math.max(0, caps[ri] - recv.food);
+      const need = Math.max(0, recv.population * 5 - Math.floor(recv.food));
+      const amount = Math.min(remaining, room, need, foodCapOf(recv));
+      if (amount <= 0) continue;
+      sender.food -= amount;
+      recv.food += amount;
+      remaining -= amount;
+      const last = flows[flows.length - 1];
+      if (last && last.fromColony === si && last.toColony === ri) last.food += amount;
+      else flows.push({ fromColony: si, toColony: ri, ore: 0, goods: 0, food: amount });
+      perFood.set(si, (perFood.get(si) ?? 0) - amount);
+      perFood.set(ri, (perFood.get(ri) ?? 0) + amount);
+    }
+  }
+  return { flows, perColonyOre: perOre, perColonyGoods: perGoods, perColonyFood: perFood };
 }
 
 /** Deterministischer Seed-Anteil für Tor-Routen (Render-Stabilität). */

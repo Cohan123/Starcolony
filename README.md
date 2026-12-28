@@ -25,8 +25,10 @@ src/core/      rng.ts (Seed-Ableitung, 4 Streams wie DF-UI), util.ts
 src/system/    starSystem.ts — Sterne/Planeten/Monde, deterministisch
 src/planet/    planetAdapter.ts — Planet -> DF-Weltgen-Parameter + Seeds
 src/worldgen/  params.ts (DF-Schema + exakte Presets), fields.ts (Feldkern,
-               Schnittstelle FieldGenerator), biomes.ts, rivers.ts,
-               geology.ts (DF-Gesteinsliste), rejection.ts (24 DF-Gründe),
+               Schnittstelle FieldGenerator), biomes.ts, hydrology.ts
+               (Priority-Flood, Flow Accumulation, Seen, Flussnetz),
+               rivers.ts (Kompat-Fassade), geology.ts (DF-Gesteinsliste),
+               rejection.ts (24 DF-Gründe),
                generator.ts (DF-Phasen-Treiber + Rejection-Schleife)
 src/local/     localMap.ts — Tile-Expansion der Embark-Karte (konsistent)
 src/colony/    simulation.ts — Gebäude, Energie, Produktion, Ticks
@@ -38,8 +40,9 @@ src/ui/        systemView.ts, worldView.ts, colonyView.ts (Canvas),
                zlevels.ts (Höhen-Ebenen −3…+5 der Koloniekarte),
                resources.ts (Erz-Stufen für die Ressourcen-Hervorhebung)
 src/main.ts    App-Steuerung, Panels, Speichern/Laden
-tests/         rng, params, biomes, worldgen, system, local/colony/save, tileset,
-               landscape, camera, local-water, zlevels, resources
+tests/         rng, params, biomes, worldgen, hydrology, system,
+               local/colony/save, tileset, landscape, camera, local-water,
+               zlevels, resources
 public/tilesets/  Oberflächen-Sheets (CC0) + manifest.json
 tools/         generate-tilesets.mjs — Sheets aus CrunchyTile-Presets erzeugen
 ```
@@ -90,13 +93,57 @@ Die Kopfzeile zeigt je Ressource Bestand **und Tagesbilanz**
 Versorgungsnetzes). Auch im Kolonie-Panel als „Tagesbilanz
 (ohne Handel)“.
 
-Das **Koloniezentrum** (3×3, passiv) ist das Gründungsgebäude und
+Jede Kolonie startet mit **150 Erz · 80 Güter · 100 Nahrung**
+(Basis-Lager 300). Das **Koloniezentrum** (3×3, passiv) ist das
+Pflicht-Erstgebäude der allerersten Kolonie des Planeten und ihre
 Hauptstadt — es darf pro Planet **nur einmal** gebaut werden
 (planetweite Prüfung inkl. Geisterbild-Rot + Meldung) und gibt
-**+2 Nahrung/Tag** passiv. Jede andere Kolonie desselben Planeten
-gilt als **Außenposten** mit **+1 Nahrung/Tag** passiv. Auf der
-Weltkarte trägt die Hauptstadt einen Goldstern; Panel/Pulldown
-beschriften Hauptstadt bzw. Außenposten.
+**+2 Nahrung/Tag** passiv; übrige Gebäude sind erst danach freigeschaltet
+(Palette gesperrt, Platzierung abgelehnt). Jede weitere Kolonie wird
+stattdessen über einen **Außenposten** (2×2, passiv, Pflicht-Erstgebäude)
+gegründet und gibt **+1 Nahrung/Tag** passiv. Auf der Weltkarte trägt die
+Hauptstadt einen Goldstern; Panel/Pulldown beschriften Hauptstadt bzw.
+Außenposten. Bei **Pause** (Stufe 0) stehen auch Fahrzeuge und Shuttles
+still — die Anzeige-Uhr läuft nur mit der Spielgeschwindigkeit (×1–×3).
+Warn-Ausrufezeichen an Gebäuden bleiben; zusätzlich gibt es ein zentrales
+**Meldungsfenster** (Panel „⚠️ Meldungen“: Nahrung, Energie, Lager,
+Wohnraum, Gründungsstatus + je Gebäude die Blockade-Gründe) und per Klick
+auf ein Gebäude (Info-Werkzeug 🔍 oder Bau-Werkzeug auf dem Gebäude) ein
+**Gebäude-Statusfenster** mit Produktion (effektiv/Soll), Bedürfnissen
+(Personal, Straße, Energie, Erz) und Gründen (`buildingStatus`/
+`colonyNotifications` in `src/colony/simulation.ts`).
+Gebäude lassen sich mit **R** um 90° rotieren (Grundfläche dreht mit,
+Platzierungsprüfung inklusive). Fahrzeuge folgen der Produktionskette:
+Mine → Industrie/Lager, Industrie → Lager, Nahrung → Gewerbe/Lager,
+Lager → Logistikzentrum/Gewerbe/Wohnhäuser.
+Gebäude werden in **Bauphasen** errichtet (Bodenplatten → Grundgerüst →
+Rohbau → fertig, je nach Typ 2–4 Tage, Fortschrittsbalken an der Baustelle;
+im Pause-Modus bleibt ein neues Gebäude auf „Bodenplatten“ stehen) und
+arbeiten — Produktion, Energie, Wohnraum, Lager, Personal — erst nach
+Fertigstellung. Die Kolonie gründet mit 100 Nahrung (kein Hunger-Alarm in
+der Bauphase; die Meldung kommt erst bei ≤ 5 Tagen Reserve) und einer
+**Einführungsration**: Die Nahrungsbilanz startet bei ±0 (Ration deckt die
+6 Start-Kolonisten), bis das erste Wohnhaus fertig ist — danach gilt die
+normale Basis (+2 Hauptstadt / +1 Außenposten) und Wachstum muss per
+Hydroponik ernährt werden. **Bindende Bilanzregel:** Neue Kolonisten ziehen
+nur ein, wenn die tägliche Nahrungsbilanz (Produktion + Einfuhr − Verbrauch
+− Ausfuhr) **positiv** ist — ein voller Speicher gleicht das nicht aus; bei
+Bilanz 0 oder negativ stoppt das Wachstum (Warnmeldung), bei Vorrat unter
+einem Tagesverbrauch greift die **Notrationierung** (Verbrauch 50 %,
+Zufriedenheit sinkt, Hysterese gegen Pendeln). Je Planetentyp gibt es ein
+eigenes Nahrungsgebäude (Lava: Geothermische Hydroponik, Wüste:
+Klimatisiertes Gewächshaus, Erdähnlich: Landwirtschaft, Ozean: Algenfarm,
+Eis: Thermisches Gewächshaus; Stein: Hydroponik) sowie 5 Forschungstechnologien
+(Panel „Forschung“). Nahrung wird gehandelt (Puffer-Regel: Export nur
+oberhalb von 5 Tagesverbräuchen, Hub verdoppelt auf 8/Tag). Details:
+`RESSOURCEN.md`.
+Zonen: Wohnhaus/Fabrik entstehen nicht mehr manuell, sondern über das
+**Zonensystem** (Werkzeuge 🏠/🏪/🏭 ziehen): Grundstücke als Wohn-, Gewerbe-
+oder Industriegebiet ausweisen — Gebäude entstehen automatisch nach
+RCI-Nachfrage, Versorgung (Nahrung/Energie/Wohnraum/Jobs/Güter/Straßen),
+Planettyp-Modifikatoren und Ressourcen, durchlaufen die Bauphasen und
+steigen über 4 Stufen (Provisorisch → Hochwertig) auf oder ab
+(`src/colony/zones.ts`, Anzeige „Zonen & Nachfrage“ im Kolonie-Panel).
 
 Mehrere Kolonien pro Welt sind **persistent**: Jede Landung an einem
 neuen Tile gründet eine eigene Kolonie (eigene lokale Karte + Zustand),
@@ -221,3 +268,15 @@ Architektur: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 Gebündelte Analyse & Sitzungsverlauf:
 [`docs/dwarf-fortress-decompile/`](docs/dwarf-fortress-decompile/README.md)
 (DF-Funde, Evidenz-Exporte, Umsetzung, Session 2026-12-09).
+
+## Experiment: Integrierte Kolonieverwaltung (nur in dieser Kopie)
+
+Diese Kopie testet ein neues Ansichtskonzept: **Sonnensystem → Orbit-Ansicht → Planetenoberfläche**.
+In der Orbit-Ansicht werden Raumdocks, Orbitalstationen (+1 Gut/Tag an die Hauptstadt) und
+Orbitalsolarparks (+6 Energie/Tag) je Planet gebaut/verwaltet (`src/orbit/orbital.ts`), unabhängig
+von der Oberflächenkolonie. Die bisherige lokale Kolonieansicht ist aus der Navigation entfernt —
+Kolonien werden auf der Planetenkarte mit 3×3-Einflussgebiet (gelb) gezeigt, ein Klick auf die
+Kolonie öffnet die zentrale **Kolonieverwaltung** (Kennzahlen, Bevölkerung, Nahrung, Ressourcen,
+Produktion/Verbrauch, Baumenü mit automatischer Bauplatzsuche, Bauaufträge, Zonen-Ausweisung am
+Zentrum). Die lokale 48×48-Karte bleibt als Simulationsraum im Hintergrund bestehen (der alte
+`ColonyView`-Code ist in dieser Kopie nur noch dormant, nicht mehr erreichbar).

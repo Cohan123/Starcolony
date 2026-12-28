@@ -102,6 +102,33 @@
       "palette": 7,
       "blocks": 4,
       "variants": 3
+    },
+    "rocky": {
+      "file": "rocky.png",
+      "preset": "procedural: tools/generate_rock_textures.py (Felsw\u00fcste)",
+      "width": 256,
+      "height": 768,
+      "palette": 4,
+      "blocks": 4,
+      "variants": 3
+    },
+    "lava": {
+      "file": "lava.png",
+      "preset": "procedural: tools/generate_rock_textures.py (Basalt/Lava)",
+      "width": 256,
+      "height": 768,
+      "palette": 4,
+      "blocks": 4,
+      "variants": 3
+    },
+    "magma": {
+      "file": "magma.png",
+      "preset": "procedural: tools/generate_rock_textures.py (fluessige Lava)",
+      "width": 256,
+      "height": 768,
+      "palette": 5,
+      "blocks": 4,
+      "variants": 3
     }
   }
 }

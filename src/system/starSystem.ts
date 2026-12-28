@@ -70,6 +70,56 @@ const STAR_CLASSES: Array<{ cls: string; tempK: number; lum: [number, number]; m
   { cls: 'A', tempK: 8200, lum: [5, 15], mass: [1.4, 1.9] },
 ];
 
+/** Test-Seed für ein Sonnensystem mit allen sechs Planetentypen (s. classifyPlanetKind). */
+export const ALL_TYPES_TEST_SEED = 'ALLE-TYPEN';
+
+function buildAllTypesPlanets(rng: Rng, nameRng: Rng): Planet[] {
+  const specs: Array<{
+    temp: [number, number]; hydro: [number, number]; tect: [number, number];
+    atmo: AtmosphereKind[]; radius: [number, number]; moons: number;
+  }> = [
+    // Reihenfolge nach wachsender Distanz: Lava → Wüste → Erdähnlich → Ozean → Stein → Eis.
+    { temp: [348, 365], hydro: [5, 25], tect: [68, 95], atmo: ['THIN', 'THICK'], radius: [4500, 8000], moons: 0 },
+    { temp: [298, 318], hydro: [4, 18], tect: [20, 60], atmo: ['THIN', 'STANDARD'], radius: [5000, 9000], moons: 1 },
+    { temp: [280, 296], hydro: [50, 70], tect: [30, 70], atmo: ['STANDARD', 'THICK'], radius: [6000, 9000], moons: 1 },
+    { temp: [275, 300], hydro: [85, 98], tect: [20, 60], atmo: ['STANDARD', 'THICK'], radius: [5500, 9000], moons: 2 },
+    { temp: [258, 272], hydro: [24, 33], tect: [35, 75], atmo: ['THIN', 'STANDARD'], radius: [4000, 7500], moons: 0 },
+    { temp: [228, 248], hydro: [35, 60], tect: [15, 55], atmo: ['THIN', 'STANDARD'], radius: [4500, 8500], moons: 1 },
+  ];
+  const orbits = [0.42, 0.75, 1.0, 1.35, 1.9, 2.8];
+  return specs.map((spec, i) => {
+    const radiusKm = Math.round(rng.floatBetween(spec.radius[0], spec.radius[1]));
+    const massEarth = Math.pow(radiusKm / 6371, 3) * rng.floatBetween(0.85, 1.15);
+    const gravity = massEarth / Math.pow(radiusKm / 6371, 2);
+    const atmosphere = spec.atmo[rng.nextBelow(spec.atmo.length)];
+    const moons: Moon[] = [];
+    for (let m = 0; m < spec.moons; m++) {
+      moons.push({
+        name: generatedName(nameRng),
+        radiusKm: Math.round(rng.floatBetween(300, 4000)),
+        orbitKm: Math.round(rng.floatBetween(20000, 400000)),
+      });
+    }
+    return {
+      id: i,
+      name: generatedName(nameRng),
+      orbitAU: orbits[i],
+      radiusKm,
+      massEarth: Math.round(massEarth * 100) / 100,
+      gravity: Math.round(gravity * 100) / 100,
+      meanTempK: Math.round(rng.floatBetween(spec.temp[0], spec.temp[1])),
+      atmosphere,
+      pressureBar: Math.round(rng.floatBetween(0.4, 2.8) * 100) / 100,
+      tectonicActivity: Math.round(rng.floatBetween(spec.tect[0], spec.tect[1])),
+      hydrology: Math.round(rng.floatBetween(spec.hydro[0], spec.hydro[1])),
+      oreRichness: Math.round(clamp(rng.gaussian(50, 30, 2, 98), 0, 100)),
+      hasRing: false,
+      landable: gravity > 0.25 && gravity < 2.2,
+      moons,
+    };
+  });
+}
+
 export function generateStarSystem(seedRaw: string): StarSystem {
   const seeds = deriveSeeds(seedRaw);
   const rng = new Rng(seeds.world);
@@ -83,6 +133,11 @@ export function generateStarSystem(seedRaw: string): StarSystem {
     luminosity: rng.floatBetween(sc.lum[0], sc.lum[1]),
     massSolar: rng.floatBetween(sc.mass[0], sc.mass[1]),
   };
+
+  // Test-Seed: ein System mit je einem landbaren Planeten aller sechs Typen.
+  if (seedRaw.trim().toUpperCase().replace(/_/g, '-') === ALL_TYPES_TEST_SEED) {
+    return { seed: seedRaw, star, planets: buildAllTypesPlanets(rng, nameRng) };
+  }
 
   const planetCount = rng.nextInt(4, 9);
   const planets: Planet[] = [];

@@ -44,6 +44,8 @@ export interface LocalTile {
 export interface LocalMap {
   width: number;
   height: number;
+  /** Planetentyp der Welt (für Textur-Stapel der Bauplatzkarte); fehlt in Altständen. */
+  planetKind?: string;
   parentTileIndex: number;
   parentTileX: number;
   parentTileY: number;
@@ -96,11 +98,16 @@ export function expandLandingTile(
   let lakeLevel = -Infinity;
   let parentLake: { cx: number; cy: number; r: number } | null = null;
   if (world.lake[tileIndex]) {
-    const mean4 = (
-      elevAt(parentX - 1, parentY) + elevAt(parentX + 1, parentY)
-      + elevAt(parentX, parentY - 1) + elevAt(parentX, parentY + 1)
-    ) / 4;
-    lakeLevel = parentElev + Math.max(2, 0.35 * Math.abs(mean4 - parentElev));
+    if (world.hydrology) {
+      // Echter Füllstand (Spill-Höhe) der Senke aus der Hydrologie.
+      lakeLevel = world.hydrology.filledElevation[tileIndex];
+    } else {
+      const mean4 = (
+        elevAt(parentX - 1, parentY) + elevAt(parentX + 1, parentY)
+        + elevAt(parentX, parentY - 1) + elevAt(parentX, parentY + 1)
+      ) / 4;
+      lakeLevel = parentElev + Math.max(2, 0.35 * Math.abs(mean4 - parentElev));
+    }
     parentLake = {
       cx: (size - 1) / 2 + rng.nextInt(-4, 4),
       cy: (size - 1) / 2 + rng.nextInt(-4, 4),
@@ -110,7 +117,10 @@ export function expandLandingTile(
   // See-Nachbarn: Ufer-Ellipse zur See-Seite hin (Level mindestens Eltern-
   // Elevation, sonst verfehlt die Interpolation die Eck-/Randzellen um <1).
   const lakeStrips: Array<{ dx: number; dy: number; level: number; cx: number; cy: number; r: number }> = [];
-  for (const [dx, dy] of DIRS8) {
+  // Uferstreifen sind der Übergang für Land-Eltern am Seeufer. Liegt das
+  // Eltern-Tile selbst im See, genügt die See-Ellipse oben — die Streifen
+  // aller See-Nachbarn würden den Teich sonst zur Flut aufsummieren.
+  for (const [dx, dy] of world.lake[tileIndex] ? [] : DIRS8) {
     const ni = neighborIdx(dx, dy);
     if (ni < 0 || !world.lake[ni]) continue;
     const srcElev = elevation[ni];
@@ -210,7 +220,8 @@ export function expandLandingTile(
         && (x - parentLake.cx) ** 2 + (y - parentLake.cy) ** 2 <= parentLake.r * parentLake.r;
       const inLakeStrip = lakeStrips.some((s) => elev <= s.level && inStrip(s.dx, s.dy, x, y)
         && (x - s.cx) ** 2 + (y - s.cy) ** 2 <= s.r * s.r);
-      if (parentBiome === 'OCEAN' || elev <= BIOME_THRESHOLDS.oceanBelowOrEqual || inOceanStrip) {
+      const isLavaWorld = world.params.planetKind === 'LAVA';
+      if (!isLavaWorld && (parentBiome === 'OCEAN' || elev <= BIOME_THRESHOLDS.oceanBelowOrEqual || inOceanStrip)) {
         water = 'OCEAN';
       } else if (inParentLake || inLakeStrip) {
         water = 'LAKE';
@@ -221,7 +232,7 @@ export function expandLandingTile(
       const biome = water === 'OCEAN' ? 'OCEAN' : classifyBiome({
         elevation: elev, rainfall: rain, temperature: temp,
         drainage: drain, volcanism: volc, savagery: sav,
-      });
+      }, undefined, world.params.planetKind);
 
       tiles[y * size + x] = {
         x, y,
@@ -243,6 +254,7 @@ export function expandLandingTile(
 
   return {
     width: size, height: size,
+    planetKind: world.params.planetKind,
     parentTileIndex: tileIndex,
     parentTileX: parentX, parentTileY: parentY,
     parentBiome,
@@ -253,7 +265,7 @@ export function expandLandingTile(
 /** DF-Embark-Analogie: Eignung eines Welt-Tiles als Landeplatz (0..100). */
 export function landingSuitability(world: GeneratedWorld, tileIndex: number): number {
   const biome = world.biomes[tileIndex];
-  if (biome === 'OCEAN' || biome === 'GLACIER') return 0;
+  if (biome === 'OCEAN' || biome === 'GLACIER' || biome === 'LAVA') return 0;
   const f = world.fields;
   const temp = f.temperature[tileIndex];
   const tempScore = clamp(100 - Math.abs(temp - 50) * 2.2, 0, 100);

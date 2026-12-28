@@ -69,3 +69,19 @@ describe('Weltgenerierung (DF-Treiber mit provisorischem Feldkern)', () => {
     expect(idx('Placing caves...')).toBeLessThan(idx('Prehistory init...'));
   });
 });
+
+describe('GRASSLAND-REJECTION-Regression (seed-beta)', () => {
+  it('seed-beta generiert erfolgreich und erfüllt das Grasland-Minimum (2080)', () => {
+    const w = generateWorld(MEDIUM_REGION, 'seed-beta', { maxAttempts: 60 });
+    expect(w.stats.biomeTiles.GRASSLAND).toBeGreaterThanOrEqual(2080);
+    expect(w.stats.biomeTiles.FOREST).toBeGreaterThanOrEqual(1040);
+    expect(w.stats.biomeTiles.HILLS).toBeGreaterThanOrEqual(2080);
+  }, 300_000);
+
+  it('Seed-Matrix: mehrere MEDIUM-Seeds bestehen die Rejection', () => {
+    for (const seed of ['seed-alpha', 'seed-gamma', 'seed-1']) {
+      const w = generateWorld(MEDIUM_REGION, seed, { maxAttempts: 60 });
+      expect(w.stats.biomeTiles.GRASSLAND).toBeGreaterThanOrEqual(2080);
+    }
+  }, 600_000);
+});

@@ -34,7 +34,8 @@ export type RejectionReason =
   | 'TOO MANY REGIONS'
   | 'LACK OF MOUNTAIN CAVES'
   | 'LACK OF LOW-LYING CAVES'
-  | 'NO CIVILIZATIONS AVAILABLE';
+  | 'NO CIVILIZATIONS AVAILABLE'
+  | 'LAVA REJECTION';
 
 export const REJECTION_REASONS: RejectionReason[] = [
   'LACK OF PEAKS',
@@ -61,6 +62,7 @@ export const REJECTION_REASONS: RejectionReason[] = [
   'LACK OF MOUNTAIN CAVES',
   'LACK OF LOW-LYING CAVES',
   'NO CIVILIZATIONS AVAILABLE',
+  'LAVA REJECTION',
 ];
 
 export interface WorldStats {
@@ -99,6 +101,7 @@ const BIOME_REASON: Record<BiomeName, RejectionReason> = {
   TUNDRA: 'TUNDRA REJECTION',
   GRASSLAND: 'GRASSLAND REJECTION',
   HILLS: 'HILLS REJECTION',
+  LAVA: 'LAVA REJECTION',
 };
 
 /** Liefert den ersten Ablehnungsgrund in DF-Enum-Reihenfolge oder null. */

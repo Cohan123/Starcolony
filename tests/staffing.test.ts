@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import type { LocalMap, LocalTile } from '../src/local/localMap';
 import {
   newColony, placeBuilding, placeRoad, tickColony, dailyBalance,
-  energyBalance, staffedBuildingIds, staffingSummary, isStaffed,
+  energyBalance, staffedBuildingIds, staffingSummary, isStaffed, freeColonists, finishConstruction,
   BUILDING_DEFS, type ColonyState,
 } from '../src/colony/simulation';
 import { applyPlanetTrade } from '../src/planet/planetNetwork';
@@ -32,31 +32,61 @@ function roadRow(c: ColonyState, local: LocalMap, y: number, x0: number, x1: num
 }
 
 describe('Personalbedarf der Gebäude', () => {
-  it('Bedarf je Typ: Kraftwerk 2, Hydroponik 3, Mine 2, Fabrik 4, Hub 2; Lager/Haus passiv 0', () => {
+  it('Bedarf je Typ: Kraftwerk 2, Hydroponik 2, Mine 1, Fabrik 2, Hub 1; Lager/Haus/Zentrum/Außenposten passiv 0', () => {
     expect(BUILDING_DEFS.POWER_PLANT.populationUse).toBe(2);
-    expect(BUILDING_DEFS.HYDROPONICS.populationUse).toBe(3);
-    expect(BUILDING_DEFS.MINE.populationUse).toBe(2);
-    expect(BUILDING_DEFS.FACTORY.populationUse).toBe(4);
-    expect(BUILDING_DEFS.LOGISTICS_HUB.populationUse).toBe(2);
+    expect(BUILDING_DEFS.HYDROPONICS.populationUse).toBe(2);
+    expect(BUILDING_DEFS.MINE.populationUse).toBe(1);
+    expect(BUILDING_DEFS.FACTORY.populationUse).toBe(2);
+    expect(BUILDING_DEFS.LOGISTICS_HUB.populationUse).toBe(1);
     expect(BUILDING_DEFS.STORAGE.populationUse).toBe(0);
     expect(BUILDING_DEFS.HABITAT.populationUse).toBe(0);
+    expect(BUILDING_DEFS.COLONY_CENTER.populationUse).toBe(0);
+    expect(BUILDING_DEFS.OUTPOST.populationUse).toBe(0);
   });
 
-  it('Zuteilung nach Priorität: Start-Population 6 besetzt Kraftwerk+Hydroponik (5), Rest unbesetzt', () => {
+  it('Zuteilung nach Priorität: Pop 6 besetzt alles (2+2+2); Pop 5 lässt die Fabrik (spätere Priorität) leer aus', () => {
     const local = syntheticMap();
     const c = newColony(); // pop 6
     expect(placeBuilding(c, local, 'FACTORY', 0, 8).ok).toBe(true);       // gebaut zuerst
     expect(placeBuilding(c, local, 'HYDROPONICS', 5, 0).ok).toBe(true);
     expect(placeBuilding(c, local, 'POWER_PLANT', 0, 0).ok).toBe(true);
-    const staffed = staffedBuildingIds(c);
+    finishConstruction(c); // fertiggestellt -> Personalzuteilung greift
     const byType = (t: string) => c.buildings.find((b) => b.type === t)!;
+    let staffed = staffedBuildingIds(c);
     expect(staffed.has(byType('POWER_PLANT').id)).toBe(true);   // 2
-    expect(staffed.has(byType('HYDROPONICS').id)).toBe(true);   // 3 (Summe 5)
-    expect(staffed.has(byType('FACTORY').id)).toBe(false);      // braucht 4, nur 1 frei
-    const sum = staffingSummary(c);
-    expect(sum.required).toBe(9);
-    expect(sum.assigned).toBe(5);
+    expect(staffed.has(byType('HYDROPONICS').id)).toBe(true);   // 2
+    expect(staffed.has(byType('FACTORY').id)).toBe(true);       // 2 (Summe 6)
+    let sum = staffingSummary(c);
+    expect(sum.required).toBe(6);
+    expect(sum.assigned).toBe(6);
+    expect(sum.unstaffed).toEqual([]);
+    expect(sum.free).toBe(0);
+    // Dynamisch nach Priorität: bei 5 Kolonisten geht Kraftwerk+Hydroponik vor, Fabrik steht.
+    c.population = 5;
+    staffed = staffedBuildingIds(c);
+    expect(staffed.has(byType('POWER_PLANT').id)).toBe(true);
+    expect(staffed.has(byType('HYDROPONICS').id)).toBe(true);
+    expect(staffed.has(byType('FACTORY').id)).toBe(false);      // braucht 2, nur 1 frei
+    sum = staffingSummary(c);
+    expect(sum.assigned).toBe(4);
     expect(sum.unstaffed.map((b) => b.type)).toEqual(['FACTORY']);
+    expect(sum.free).toBe(1);
+    expect(freeColonists(c)).toBe(1);
+  });
+
+  it('Freie Kolonisten: ohne Gebäude alle frei; bei Personalmangel 0, nie negativ', () => {
+    const local = syntheticMap();
+    const c = newColony(); // pop 6
+    expect(freeColonists(c)).toBe(6);
+    expect(placeBuilding(c, local, 'POWER_PLANT', 0, 0).ok).toBe(true); // 2 Personal
+    finishConstruction(c);
+    expect(freeColonists(c)).toBe(4);
+    c.population = 1; // Kraftwerk unbesetzt -> niemand zugeteilt -> 1 frei (nicht negativ)
+    expect(freeColonists(c)).toBe(1);
+    c.population = 0;
+    expect(freeColonists(c)).toBe(0);
+    c.population = 12; // Wachstum: mehr Frei nachschiebbar
+    expect(freeColonists(c)).toBe(10);
   });
 
   it('Unbesetztes Kraftwerk erzeugt keine Energie; besetzte Gebäude schon', () => {
@@ -64,6 +94,7 @@ describe('Personalbedarf der Gebäude', () => {
     const c = newColony();
     c.population = 1; // zu wenig für Kraftwerk (2)
     expect(placeBuilding(c, local, 'POWER_PLANT', 0, 0).ok).toBe(true);
+    finishConstruction(c);
     expect(energyBalance(c).produced).toBe(0);
     c.population = 2;
     expect(energyBalance(c).produced).toBe(12);
@@ -75,6 +106,7 @@ describe('Personalbedarf der Gebäude', () => {
     expect(placeBuilding(c, local, 'POWER_PLANT', 0, 0).ok).toBe(true);
     const mine = placeBuilding(c, local, 'MINE', 8, 0);
     expect(mine.ok).toBe(true);
+    finishConstruction(c);
     roadRow(c, local, 0, 4, 7);
     // pop 6: Kraftwerk 2 + Mine 2 besetzt -> Förderung läuft
     expect(tickColony(c, local).minedOre).toBeGreaterThan(0);
@@ -90,18 +122,19 @@ describe('Personalbedarf der Gebäude', () => {
     expect(placeBuilding(c, local, 'POWER_PLANT', 0, 0).ok).toBe(true);
     expect(placeBuilding(c, local, 'MINE', 8, 0).ok).toBe(true);
     expect(placeBuilding(c, local, 'FACTORY', 4, 4).ok).toBe(true);
+    finishConstruction(c);
     roadRow(c, local, 0, 4, 7);
     roadRow(c, local, 1, 7, 7);
     roadRow(c, local, 2, 7, 7);
     roadRow(c, local, 3, 7, 7);
-    c.population = 6; // Kraftwerk 2 + Mine 2 besetzt, Fabrik (4) nicht
+    c.population = 6; // Kraftwerk 2 + Mine 1 + Fabrik 2 = 5 besetzt, alle laufen
     const bal = dailyBalance(c, local, 0, 0);
-    expect(bal.ore).toBe(2);        // Mine fördert, Fabrik verbraucht nichts
-    expect(bal.goods).toBeLessThanOrEqual(0);
-    c.population = 8; // Fabrik jetzt auch besetzt
+    expect(bal.ore).toBe(0);        // Mine (Reichtum 50 -> 3) fördert, Fabrik verbraucht 3
+    expect(bal.goods).toBeGreaterThan(0); // Fabrik produziert 2 Güter
+    c.population = 4; // Kraftwerk 2 + Mine 1 besetzt, Fabrik (2 nötig, 1 frei) steht
     const bal2 = dailyBalance(c, local, 0, 0);
-    expect(bal2.goods).toBeGreaterThan(0);
-    expect(bal2.ore).toBeLessThan(bal.ore);
+    expect(bal2.goods).toBeLessThanOrEqual(0);
+    expect(bal2.ore).toBeGreaterThan(bal.ore); // nur Förderung übrig
   });
 
   it('Unbesetztes Logistikzentrum: Basis-Kapacity + Standard-Routing trotz Sperre', () => {

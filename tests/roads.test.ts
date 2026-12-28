@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import type { LocalMap, LocalTile } from '../src/local/localMap';
 import {
   newColony, placeBuilding, placeRoad, removeRoad, roadAt,
-  roadComponents, tickColony, ROAD_COST_ORE, type ColonyState,
+  roadComponents, tickColony, ROAD_COST_ORE, START_ORE, finishConstruction, type ColonyState,
 } from '../src/colony/simulation';
 
 function syntheticMap(overrides: (t: LocalTile) => Partial<LocalTile> = () => ({})): LocalMap {
@@ -33,7 +33,7 @@ describe('Straßen & Warenaustausch', () => {
     const local = syntheticMap((t) => (t.x === 3 && t.y === 3 ? { water: 'LAKE' } : {}));
     const c = newColony();
     expect(placeRoad(c, local, 1, 1).ok).toBe(true);
-    expect(c.ore).toBe(120 - ROAD_COST_ORE);
+    expect(c.ore).toBe(START_ORE - ROAD_COST_ORE);
     expect(roadAt(c, 1, 1)).toBe(true);
     const dup = placeRoad(c, local, 1, 1);
     expect(dup.ok).toBe(false);
@@ -71,6 +71,7 @@ describe('Straßen & Warenaustausch', () => {
     expect(placeBuilding(c, local, 'POWER_PLANT', 0, 0).ok).toBe(true);
     expect(placeBuilding(c, local, 'MINE', 8, 2).ok).toBe(true);
     expect(placeBuilding(c, local, 'FACTORY', 4, 6).ok).toBe(true); // 4x4: x4..7,y6..9
+    finishConstruction(c);
     c.population = 8; // Kraftwerk2+Mine2+Fabrik4 voll besetzt (sonst steht die Fabrik)
     // Nur Kraftwerk<->Mine verbunden (Zeile 2), Fabrik isoliert:
     roadRow(c, local, 2, 4, 7);
@@ -90,6 +91,7 @@ describe('Straßen & Warenaustausch', () => {
     const c = newColony();
     expect(placeBuilding(c, local, 'POWER_PLANT', 0, 0).ok).toBe(true); // 0..3
     expect(placeBuilding(c, local, 'MINE', 4, 0).ok).toBe(true);        // 4..5, berührt Kraftwerk bei x=3|4
+    finishConstruction(c);
     expect(roadComponents(c).connected.size).toBe(2);
     expect(tickColony(c, local).minedOre).toBeGreaterThan(0);
   });
@@ -100,8 +102,12 @@ describe('Straßen & Warenaustausch', () => {
     expect(placeBuilding(c, local, 'HABITAT', 6, 6).ok).toBe(true); // isoliert, Housing 16
     let report = tickColony(c, local);
     expect(report.populationDelta).toBe(0);
+    finishConstruction(c); // Wohnhaus fertig (erster Tick oben lief unfertig ohne Wachstum)
     // Kraftwerk direkt daneben bauen (berührt Wohnhaus bei x=5|6? Kraftwerk 4x4 ab (2,6): x2..5)
     expect(placeBuilding(c, local, 'POWER_PLANT', 2, 6).ok).toBe(true);
+    // Hydroponik berührt Wohnhaus (x6|7): Bilanz 1+6-6=+1 -> Wachstum erlaubt
+    expect(placeBuilding(c, local, 'HYDROPONICS', 7, 6).ok).toBe(true);
+    finishConstruction(c);
     report = tickColony(c, local);
     expect(report.populationDelta).toBe(1);
   });

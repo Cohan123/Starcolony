@@ -3,7 +3,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
-  BLOB_MASKS, BLOB_SLOT, BIOME_STACKS, LAYER_ORDER, WATER_STACK,
+  BLOB_MASKS, BLOB_SLOT, BIOME_STACKS, LAYER_ORDER, WATER_STACK, biomeBaseColor,
   permuteMask, reduceMask, stackForBiome, TILE_PX,
 } from '../src/ui/tileset';
 import { BIOME_LABELS_DE, type Biome } from '../src/worldgen/biomes';
@@ -71,14 +71,14 @@ describe('Layer-Stapel', () => {
         expect(idx).toBeGreaterThan(last);
         last = idx;
       }
-      expect(stack[0]).toBe('ocean');
+      if (biome !== 'LAVA') expect(stack[0]).toBe('ocean');
       expect(stackForBiome(biome)).toBe(stack);
     }
   });
 
   it('Landbiome stapeln auf Ozean/Shallows/Beach (Küsten-Erosion)', () => {
     for (const biome of Object.keys(BIOME_LABELS_DE) as Biome[]) {
-      if (biome === 'OCEAN') continue;
+      if (biome === 'OCEAN' || biome === 'LAVA') continue;
       expect(BIOME_STACKS[biome]).toContain('beach');
       expect(BIOME_STACKS[biome]).toContain('shallows');
     }
@@ -123,5 +123,50 @@ describe('Generierte Assets (public/tilesets)', () => {
   it('LICENSE-Hinweis (CC0) liegt bei', () => {
     const readme = readFileSync(path.join(dir, 'README.txt'), 'utf8');
     expect(readme).toContain('CC0');
+  });
+});
+
+describe('Planetentyp-Stapel (Stein/Lava)', () => {
+  it('Steinplanet: Wüste/Hügel als Fels statt Sand', () => {
+    expect(stackForBiome('DESERT', 'ROCKY')).toContain('rocky');
+    expect(stackForBiome('DESERT', 'ROCKY')).not.toContain('desert');
+    expect(stackForBiome('HILLS', 'ROCKY')).toContain('rocky');
+    expect(stackForBiome('MOUNTAINS', 'ROCKY')).toEqual(['ocean', 'shallows', 'beach', 'rocky', 'mountains']);
+  });
+
+  it('Lavaplanet: Basalt/Lava statt Sand auf Wüste/Hügeln', () => {
+    expect(stackForBiome('DESERT', 'LAVA')).toContain('lava');
+    expect(stackForBiome('HILLS', 'LAVA')).toContain('lava');
+    expect(stackForBiome('MOUNTAINS', 'LAVA')).toEqual(['ocean', 'shallows', 'beach', 'lava', 'mountains']);
+  });
+
+  it('Andere Typen unverändert; Stapel bleiben Teilfolgen von LAYER_ORDER', () => {
+    expect(stackForBiome('DESERT', 'EARTH_LIKE')).toEqual(BIOME_STACKS.DESERT);
+    expect(stackForBiome('DESERT')).toEqual(BIOME_STACKS.DESERT);
+    for (const kind of ['ROCKY', 'LAVA'] as const) {
+      for (const biome of ['DESERT', 'HILLS', 'MOUNTAINS'] as Biome[]) {
+        const stack = stackForBiome(biome, kind);
+        let last = -1;
+        for (const layer of stack) {
+          const idx = LAYER_ORDER.indexOf(layer);
+          expect(idx).toBeGreaterThan(last);
+          last = idx;
+        }
+      }
+    }
+  });
+});
+
+describe('Zoom-out-Fallbackfarben (biomeBaseColor)', () => {
+  it('Steinplanet: Wüste/Hügel felsgrau statt Sandgelb', () => {
+    expect(biomeBaseColor('DESERT', 'ROCKY')).toBe('#6e6259');
+    expect(biomeBaseColor('HILLS', 'ROCKY')).toBe('#6e6259');
+    expect(biomeBaseColor('DESERT')).toBe('#d9b45b');
+  });
+  it('Lavaplanet: Basalt statt Sand, Lava-Biom orange', () => {
+    expect(biomeBaseColor('DESERT', 'LAVA')).toBe('#301812');
+    expect(biomeBaseColor('HILLS', 'LAVA')).toBe('#301812');
+    expect(biomeBaseColor('LAVA', 'LAVA')).toBe('#d95f26');
+    expect(biomeBaseColor('LAVA')).toBe('#d95f26');
   });
 });

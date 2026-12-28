@@ -22,7 +22,10 @@ import {
 import {
   ProvisionalMeshFieldGenerator, type FieldGenerator, type FieldMaps,
 } from './fields';
-import { formRiversAndLakes, countRiverComponents, type RiverResult } from './rivers';
+import { countRiverComponents, type RiverResult } from './rivers';
+import { computeHydrology, type HydrologyParams, type HydrologyResult } from './hydrology';
+import { getPlanetProfile, adjustedWorldParams, PLANET_PROFILES, type PlanetaryGenerationProfile } from './planetProfiles';
+import type { PlanetKind } from '../colony/zones';
 import { checkRejection, bandIndexForField, type WorldStats, type RejectionReason } from './rejection';
 import { rocksByClass, type TileGeology } from './geology';
 import type { BiomeName, WorldGenParams } from './params';
@@ -46,6 +49,8 @@ export interface GeneratedWorld {
   biomes: Biome[];
   river: Uint8Array;
   lake: Uint8Array;
+  /** Hydrologie-Detaildaten (Flussrichtung/Akkumulation/Ordnung, Debug-Overlay). Fehlt bei per `deserializeWorld` geladenen Alt-Spielständen. */
+  hydrology?: HydrologyResult;
   geology: TileGeology[];
   /** -100 (böse) … +100 (gut), 0 neutral. Provisorisch s. Kopfkommentar. */
   affinity: Int16Array;
@@ -63,6 +68,8 @@ export interface GenerateOptions {
   maxAttempts?: number;
   fieldGenerator?: FieldGenerator;
   onStatus?: (status: WorldStatus) => void;
+  /** Hydrologie-Parameter (Flussdichte, Schwelle, Erosion, Mäander …), s. hydrology.ts. */
+  hydrology?: Partial<HydrologyParams>;
 }
 
 export class WorldGenerationError extends Error {
@@ -86,6 +93,14 @@ export function generateWorld(
   const fieldGen = options.fieldGenerator ?? new ProvisionalMeshFieldGenerator();
   const seeds = deriveSeeds(seedRaw);
   const worldRng = new Rng(seeds.world);
+  const planetKind: PlanetKind = (params.planetKind && params.planetKind in PLANET_PROFILES)
+    ? (params.planetKind as PlanetKind) : 'EARTH_LIKE';
+  const profile = getPlanetProfile(planetKind);
+  const genParams = adjustedWorldParams(params, profile);
+  // Trockenprofile (Ozeananteil ≤ 5 %): Flutung bleibt, aber kein Ozean-Biom-Minimum in der Rejection.
+  const rejParams: WorldGenParams = (profile.oceanFraction !== null && profile.oceanFraction <= 0.05 && planetKind !== 'LAVA')
+    ? { ...genParams, regionCounts: { ...genParams.regionCounts, OCEAN: [0, genParams.regionCounts.OCEAN[1], genParams.regionCounts.OCEAN[2]] } }
+    : genParams;
   const log: RejectionReason[] = [];
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -93,32 +108,40 @@ export function generateWorld(
     const status = (s: WorldStatus) => options.onStatus?.(s);
 
     status('Preparing elevation...');
-    const fields = fieldGen.generate(params, rng);
+    const fields = fieldGen.generate(genParams, rng);
     status('Setting temperature...');
 
     // Preset-Punkte: Peaks (Elevation 400) und Vulkane (Volcanism 100)
     // auf die höchsten/geeignetsten Tiles setzen (provisorisch; DF-Hilfetext:
     // "check your preset elevations for the elevation 400").
-    const peaks = forceExtremes(fields.elevation, params.elevation[1], params.peakNumberMin, rng, params.dimX, params.dimY);
-    const volcanoes = forceExtremes(fields.volcanism, params.volcanism[1], params.volcanoMin, rng, params.dimX, params.dimY, fields.elevation);
+    const peaks = forceExtremes(fields.elevation, genParams.elevation[1], genParams.peakNumberMin, rng, genParams.dimX, genParams.dimY);
+    const volcanoes = forceExtremes(fields.volcanism, genParams.volcanism[1], genParams.volcanoMin, rng, genParams.dimX, genParams.dimY, fields.elevation);
 
     // Ozean-Platzierung von den Rändern her (provisorisch, REA-Lücke:
     // DFs Rand-Ozean-Logik/Partial-Complete-Vergabe nicht extrahiert;
     // Param-Namen PARTIAL/COMPLETE_OCEAN_EDGE_MIN sind belegt).
-    placeOceans(fields, params);
+    placeOceans(fields, genParams);
 
-    status('Running rivers...');
-    const rivers = formRiversAndLakes(fields, params.riverMins, rng.fork('rivers'));
-    status('Forming lakes and minerals...');
-
+    // Biom-Mindestabdeckung zuerst: sie kann Elevationen noch anheben
+    // (Mountains auf 320). Die Hydrologie muss auf dem endgültigen Feld
+    // laufen, sonst gälten ihre Höhen-/Abflussgarantien nicht mehr.
     status('Growing vegetation...');
     // Biom-Mindestabdeckung über Preset-Platzierung (provisorisch, Lücke #3):
     // DF erreicht die REGION_COUNTS-Minima über seine Preset-/Mesh-Logik;
     // hier werden die bestgeeigneten Tiles auf die Biom-Bedingungen angepasst.
-    ensureBiomeMinima(fields, params, peaks, volcanoes);
-    const biomes = classifyAll(fields);
+    ensureBiomeMinima(fields, genParams, peaks, volcanoes, profile);
+
+    status('Running rivers...');
+    const rivers = computeHydrology(fields, {
+      riverMins: genParams.riverMins,
+      params: options.hydrology,
+      seed: seeds.world,
+      mode: profile.hydrologyMode,
+    });
+    status('Forming lakes and minerals...');
+    const biomes = classifyAll(fields, profile);
     status('Verifying terrain...');
-    const geology = assignGeology(fields, biomes, volcanoes, params, rng.fork('geology'));
+    const geology = assignGeology(fields, biomes, volcanoes, genParams, rng.fork('geology'), profile);
     status('Importing wildlife...');
     status('Recounting legends...');
     status('Finished prehistory...');
@@ -135,12 +158,12 @@ export function generateWorld(
     status('Prehistory init...');
     const subregions = assignSubregions(biomes, fields.width, fields.height, params.subregionMax);
 
-    const stats = computeStats(fields, biomes, rivers, subregions, peaks, volcanoes, caves, affinity, params);
-    const reason = checkRejection(stats, params);
+    const stats = computeStats(fields, biomes, rivers, subregions, peaks, volcanoes, caves, affinity, genParams);
+    const reason = checkRejection(stats, rejParams);
     if (reason === null) {
       return {
         params, seeds, fields, biomes,
-        river: rivers.river, lake: rivers.lake,
+        river: rivers.river, lake: rivers.lake, hydrology: rivers,
         geology, affinity, subregions,
         peaks, volcanoes,
         mountainCaves: caves.mountain, otherCaves: caves.other,
@@ -223,6 +246,7 @@ const BIOME_IDEALS: Partial<Record<BiomeName, { rain: number; drainage: number; 
  */
 function ensureBiomeMinima(
   fields: FieldMaps, params: WorldGenParams, peaks: number[], volcanoes: number[],
+  profile?: PlanetaryGenerationProfile,
 ): void {
   const { width: w, height: h } = fields;
   const fixed = new Set<number>([...peaks, ...volcanoes]);
@@ -232,9 +256,23 @@ function ensureBiomeMinima(
 
   const classifyNow = () => {
     const c = Object.fromEntries(BIOME_NAMES.map((b) => [b, 0])) as Record<BiomeName, number>;
-    const biomesNow = classifyAll(fields);
+    const biomesNow = classifyAll(fields, profile);
     for (const b of biomesNow) c[b as BiomeName]++;
     return { counts: c, biomesNow };
+  };
+
+  // Sperrt `min` Tiles des Bioms, damit spätere Konvertierungen (z. B. Hügelland
+  // nach Grasland) bereits erfüllte Minima nicht wieder auffressen können.
+  // Überschüssige Tiles bleiben verfügbar (Opfermasse für spätere Biome).
+  const lockBiomeMinimum = (biome: BiomeName, min: number): void => {
+    const now = classifyNow().biomesNow;
+    let keep = min;
+    for (let i = 0; i < w * h && keep > 0; i++) {
+      if (!unlocked.has(i) && now[i] === biome) keep--;
+    }
+    for (let i = 0; i < w * h && keep > 0; i++) {
+      if (unlocked.has(i) && now[i] === biome) { unlocked.delete(i); keep--; }
+    }
   };
 
   for (const biome of BIOME_NAMES) {
@@ -242,7 +280,7 @@ function ensureBiomeMinima(
     if (min <= 0) continue;
     const { counts, biomesNow } = classifyNow();
     const deficit = min - counts[biome];
-    if (deficit <= 0) continue;
+    if (deficit <= 0) { lockBiomeMinimum(biome, min); continue; }
 
     const isMid = (i: number) => fields.elevation[i] >= 100 && fields.elevation[i] <= 299;
     const isOceanTile = (i: number) => fields.elevation[i] <= OCEAN_LEVEL;
@@ -287,10 +325,11 @@ function ensureBiomeMinima(
       unlocked.delete(i);
       converted++;
     }
+    lockBiomeMinimum(biome, min);
   }
 }
 
-function classifyAll(fields: FieldMaps): Biome[] {
+function classifyAll(fields: FieldMaps, profile?: PlanetaryGenerationProfile): Biome[] {
   const out: Biome[] = new Array(fields.width * fields.height);
   for (let i = 0; i < out.length; i++) {
     out[i] = classifyBiome({
@@ -300,7 +339,7 @@ function classifyAll(fields: FieldMaps): Biome[] {
       drainage: fields.drainage[i],
       volcanism: fields.volcanism[i],
       savagery: fields.savagery[i],
-    });
+    }, profile?.allowedBiomes, profile?.kind);
   }
   return out;
 }
@@ -339,7 +378,7 @@ function forceExtremes(
 
 function assignGeology(
   fields: FieldMaps, biomes: Biome[], volcanoes: number[],
-  params: WorldGenParams, rng: Rng,
+  params: WorldGenParams, rng: Rng, profile?: PlanetaryGenerationProfile,
 ): TileGeology[] {
   const volcanoSet = new Set(volcanoes);
   const out: TileGeology[] = new Array(fields.elevation.length);
@@ -361,11 +400,13 @@ function assignGeology(
     } else {
       rock = rng.pick(rocksByClass('SEDIMENTARY'));
     }
-    const oreRichness = roundClamp(rng.gaussian(oreCenter, 22, 0, 100), 0, 100);
+    const oreRaw = rng.gaussian(oreCenter, 22, 0, 100);
+    const oreRichness = roundClamp(oreRaw * (profile?.oreRichnessFactor ?? 1), 0, 100);
+    const aquifer = profile && profile.aquiferChance !== null ? rng.chance(profile.aquiferChance) : rock.aquifer;
     out[i] = {
       rockName: rock.name,
       rockClass: rock.rockClass,
-      aquifer: rock.aquifer,
+      aquifer,
       flux: rock.flux,
       oreRichness,
       hasFlux: rock.flux,

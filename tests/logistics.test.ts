@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import type { LocalMap, LocalTile } from '../src/local/localMap';
 import {
   newColony, placeBuilding, placeRoad, routingOf, hasLogisticsHub,
-  BUILDING_DEFS, addManualRoute, removeManualRoute, manualRoutes, footprintCells,
+  BUILDING_DEFS, addManualRoute, removeManualRoute, manualRoutes, footprintCells, finishConstruction,
   type ColonyState,
 } from '../src/colony/simulation';
 import { applyPlanetTrade } from '../src/planet/planetNetwork';
@@ -39,6 +39,7 @@ function twoColonies(withHub: boolean): { a: ColonyState; b: ColonyState; local:
   if (withHub) {
     expect(placeBuilding(a, local, 'LOGISTICS_HUB', 0, 6).ok).toBe(true);
     expect(placeBuilding(b, local, 'LOGISTICS_HUB', 0, 6).ok).toBe(true);
+    finishConstruction(a); finishConstruction(b); // Hub muss fertig/besetzt sein für ×2-Kapazität
   }
   a.ore = 90; a.goods = 80;
   b.ore = 2; b.goods = 8;
@@ -87,7 +88,7 @@ describe('Logistikzentrum & Routing', () => {
   it('routingOf migriert alte Stände auf Defaults (alles an)', () => {
     const c = newColony();
     delete (c as Partial<ColonyState>).routing;
-    expect(routingOf(c)).toEqual({ exportOre: true, exportGoods: true, importOre: true, importGoods: true });
+    expect(routingOf(c)).toEqual({ exportOre: true, exportGoods: true, importOre: true, importGoods: true, exportFood: true, importFood: true });
   });
 });
 
@@ -99,6 +100,7 @@ describe('Manuelle Logistikrouten & Mehrfach-Belieferung', () => {
     expect(placeBuilding(c, local, 'MINE', 10, 0).ok).toBe(true);
     expect(placeBuilding(c, local, 'FACTORY', 4, 4).ok).toBe(true);
     expect(placeBuilding(c, local, 'FACTORY', 4, 9).ok).toBe(true);
+    finishConstruction(c);
     roadRow(c, local, 0, 4, 9);
     for (let y = 1; y <= 8; y++) roadRow(c, local, y, 8, 8);
     roadRow(c, local, 8, 7, 7);
@@ -114,6 +116,7 @@ describe('Manuelle Logistikrouten & Mehrfach-Belieferung', () => {
     const fac = placeBuilding(c, local, 'FACTORY', 0, 0);
     const sto = placeBuilding(c, local, 'STORAGE', 8, 0);
     expect(fac.ok && sto.ok).toBe(true);
+    finishConstruction(c);
     if (!fac.ok || !sto.ok) return;
     // Ohne Straße: kein Pfad
     const noPath = addManualRoute(c, fac.building.id, sto.building.id,
@@ -163,6 +166,7 @@ describe('Fahrzeuge (lokale Trips + Shuttle)', () => {
     expect(placeBuilding(c, local, 'POWER_PLANT', 0, 0).ok).toBe(true);
     expect(placeBuilding(c, local, 'MINE', 8, 0).ok).toBe(true);
     expect(placeBuilding(c, local, 'FACTORY', 4, 4).ok).toBe(true); // 4..7, 4..7
+    finishConstruction(c);
     roadRow(c, local, 0, 4, 7);
     roadRow(c, local, 1, 7, 7);
     roadRow(c, local, 2, 7, 7);

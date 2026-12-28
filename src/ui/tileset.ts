@@ -18,12 +18,12 @@ import type { Biome } from '../worldgen/biomes';
 import { BIOME_COLORS } from '../worldgen/biomes';
 
 export type TerrainLayer =
-  | 'ocean' | 'shallows' | 'beach' | 'plains' | 'desert'
+  | 'ocean' | 'shallows' | 'beach' | 'plains' | 'desert' | 'rocky' | 'lava' | 'magma'
   | 'glacier' | 'tundra' | 'swamp' | 'forest' | 'hills' | 'mountains';
 
 /** Malreihenfolge, unten zuerst. Jede Stapel-Liste unten ist eine Teilfolge hiervon. */
 export const LAYER_ORDER: readonly TerrainLayer[] = [
-  'ocean', 'shallows', 'beach', 'plains', 'desert',
+  'ocean', 'shallows', 'beach', 'plains', 'desert', 'rocky', 'lava', 'magma',
   'glacier', 'tundra', 'swamp', 'forest', 'hills', 'mountains',
 ];
 
@@ -38,12 +38,25 @@ export const BIOME_STACKS: Record<Biome, readonly TerrainLayer[]> = {
   SWAMP: ['ocean', 'shallows', 'beach', 'plains', 'swamp'],
   GLACIER: ['ocean', 'shallows', 'beach', 'plains', 'glacier'],
   TUNDRA: ['ocean', 'shallows', 'beach', 'plains', 'tundra'],
+  LAVA: ['magma'],
 };
 
 /** Wasserzellen (See/Ozean/Fluss) der lokalen Karte: nur der Ozean-Layer. */
 export const WATER_STACK: readonly TerrainLayer[] = ['ocean'];
 
-export function stackForBiome(biome: Biome): readonly TerrainLayer[] {
+export function stackForBiome(biome: Biome, planetKind?: string): readonly TerrainLayer[] {
+  // Stein-/Lavaplaneten: Wüsten-/Hügel-Biome erscheinen als Fels- bzw. Basaltland
+  // statt als Sand (sonst wirken alle Trockenplaneten wie Wüsten).
+  if (planetKind === 'ROCKY') {
+    if (biome === 'DESERT') return ['ocean', 'shallows', 'beach', 'rocky'];
+    if (biome === 'HILLS') return ['ocean', 'shallows', 'beach', 'rocky'];
+    if (biome === 'MOUNTAINS') return ['ocean', 'shallows', 'beach', 'rocky', 'mountains'];
+  }
+  if (planetKind === 'LAVA') {
+    if (biome === 'DESERT') return ['ocean', 'shallows', 'beach', 'lava'];
+    if (biome === 'HILLS') return ['ocean', 'shallows', 'beach', 'lava'];
+    if (biome === 'MOUNTAINS') return ['ocean', 'shallows', 'beach', 'lava', 'mountains'];
+  }
   return BIOME_STACKS[biome];
 }
 
@@ -223,6 +236,13 @@ export function drawTerrainTiles(ctx: CanvasRenderingContext2D, grid: TerrainDra
 }
 
 /** Hintergrundfarbe einer Zelle (Unterlage unter den transparenten Layer-Kanten). */
-export function biomeBaseColor(biome: Biome): string {
+export function biomeBaseColor(biome: Biome, planetKind?: string): string {
+  // Zoom-out-Fallback (Farbflächen statt Textur) passend zum Stapel der Textur-Ansicht:
+  // Steinplaneten = Felsgrau statt Sandgelb, Lavaplaneten = dunkles Basalt statt Sand/Braun.
+  if (planetKind === 'ROCKY' && (biome === 'DESERT' || biome === 'HILLS')) return '#6e6259';
+  if (planetKind === 'LAVA') {
+    if (biome === 'DESERT' || biome === 'HILLS') return '#301812';
+    if (biome === 'MOUNTAINS') return '#5a3a2c';
+  }
   return BIOME_COLORS[biome];
 }

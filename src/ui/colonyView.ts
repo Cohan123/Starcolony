@@ -1,11 +1,10 @@
-import { BIOME_COLORS } from '../worldgen/biomes';
 import type { LocalMap, LocalTile } from '../local/localMap';
 import {
   BUILDING_DEFS, canPlaceBuilding, footprintCells, roadAt, roadComponents, roadList,
-  ROAD_COST_ORE, buildingAtCell, staffedBuildingIds,
+  ROAD_COST_ORE, RAIL_COST_ORE, buildingAtCell, staffedBuildingIds, isUnderConstruction, constructionStage, footprintDimsFor, railList, railAt, isBridgeableCell, canBridgeAt,
   type BuildingType, type ColonyState, type PlacedBuilding,
 } from '../colony/simulation';
-import { drawTerrainTiles, stackForBiome, WATER_STACK } from './tileset';
+import { drawTerrainTiles, stackForBiome, WATER_STACK, biomeBaseColor } from './tileset';
 import { decorForCell, hash01, hillshade, type DecorKind } from './landscape';
 import { GridCamera } from './camera';
 import {
@@ -29,6 +28,10 @@ export interface ColonyViewState {
   routeSource: { x: number; y: number } | null;
   /** Planetweit existiert schon ein Koloniezentrum (Geisterbild für COLONY_CENTER). */
   colonyCenterExists: boolean;
+  /** Pflicht-Erstgebäude der aktiven Kolonie (null = Gründung steht, alles erlaubt). */
+  foundingRequired?: BuildingType | null;
+  /** Aktuelle Bau-Rotation in Vierteldrehungen (R-Taste) für das Geisterbild. */
+  pendingRotation?: number;
 }
 
 /**
@@ -76,10 +79,12 @@ export class ColonyView {
     // Oberfläche sichtbar (scharf) oder eine Ebene tiefer (neblig, Klippe).
     const showSurface = (i: number): boolean => vis[i] === 'surface' || vis[i] === 'fog';
     const roadSet = new Set(colony ? roadList(colony).map((r) => `${r.x},${r.y}`) : []);
+    const railSet = new Set(colony ? railList(colony).map((r) => `${r.x},${r.y}`) : []);
+    const transportSet = new Set([...roadSet, ...railSet]);
     const footprintSet = new Set<string>();
     if (colony) {
       for (const b of colony.buildings) {
-        for (const c of footprintCells(b.type, b.x, b.y)) footprintSet.add(`${c.x},${c.y}`);
+        for (const c of footprintCells(b.type, b.x, b.y, b.rotation)) footprintSet.add(`${c.x},${c.y}`);
       }
     }
     const connectedSet = colony ? roadComponents(colony).connected : new Set<number>();
@@ -98,7 +103,7 @@ export class ColonyView {
         // der Nebel wird nach den Layern als Schicht darübergelegt.
         ctx.fillStyle = t.water === 'OCEAN' || t.water === 'LAKE' ? '#1d4e89'
           : t.water === 'RIVER' ? '#2f7fc4'
-          : BIOME_COLORS[t.biome];
+          : biomeBaseColor(t.biome, local.planetKind);
       } else {
         ctx.fillStyle = undergroundColor(t, level, local.parentTileIndex);
       }
@@ -108,17 +113,41 @@ export class ColonyView {
     drawTerrainTiles(ctx, {
       width: w, height: h, cell: this.cell, offX: this.offX, offY: this.offY,
       stacks: local.tiles.map((t, i) => (!showSurface(i) ? []
-        : t.water !== 'NONE' ? WATER_STACK : stackForBiome(t.biome))),
+        : t.water !== 'NONE' ? WATER_STACK : stackForBiome(t.biome, local.planetKind))),
     });
+
+    // Zonen-Ausweisung (Wohnen grün / Gewerbe blau / Industrie gelb) auf der Oberfläche.
+    if (colony?.zones?.length) {
+      const zoneColors: Record<string, string> = {
+        RESIDENTIAL: 'rgba(74,222,128,', COMMERCIAL: 'rgba(96,165,250,', INDUSTRIAL: 'rgba(250,204,21,',
+      };
+      const zoneMap = new Map(colony.zones.map((z) => [`${z.x},${z.y}`, z.type] as const));
+      for (let i = 0; i < local.tiles.length; i++) {
+        if (!showSurface(i)) continue;
+        const zt = zoneMap.get(`${local.tiles[i].x},${local.tiles[i].y}`);
+        if (!zt) continue;
+        const onBuilding = footprintSet.has(`${local.tiles[i].x},${local.tiles[i].y}`);
+        ctx.fillStyle = `${zoneColors[zt]}${onBuilding ? 0.16 : 0.38})`;
+        ctx.fillRect(this.offX + local.tiles[i].x * this.cell, this.offY + local.tiles[i].y * this.cell, this.cell, this.cell);
+      }
+    }
 
     // Straßen (nur Oberfläche/Nebel): Asphalt mit Verbindungsstücken zu
     // Nachbar-Straßen und angrenzenden Gebäude-Grundflächen.
-    if (colony && roadSet.size) {
+    if (colony && transportSet.size) {
       for (let i = 0; i < local.tiles.length; i++) {
         const t = local.tiles[i];
         if (!showSurface(i) || !roadSet.has(`${t.x},${t.y}`)) continue;
         const px = this.offX + t.x * this.cell, py = this.offY + t.y * this.cell;
-        drawRoadCell(ctx, t.x, t.y, px, py, this.cell, roadSet, footprintSet, local.parentTileIndex);
+        if (isBridgeableCell(local, t.x, t.y)) drawBridgeCell(ctx, t.x, t.y, px, py, this.cell, transportSet, false);
+        else drawRoadCell(ctx, t.x, t.y, px, py, this.cell, transportSet, footprintSet, local.parentTileIndex);
+      }
+      for (let i = 0; i < local.tiles.length; i++) {
+        const t = local.tiles[i];
+        if (!showSurface(i) || !railSet.has(`${t.x},${t.y}`)) continue;
+        const px = this.offX + t.x * this.cell, py = this.offY + t.y * this.cell;
+        if (isBridgeableCell(local, t.x, t.y)) drawBridgeCell(ctx, t.x, t.y, px, py, this.cell, transportSet, true);
+        else drawRailCell(ctx, t.x, t.y, px, py, this.cell, transportSet);
       }
       // Tor-Anschlüsse: Straßen am Kartenrand = Anschlussstelle zur
       // Planetenoberfläche (cyan Pfeilring je Rand-Zelle).
@@ -190,11 +219,11 @@ export class ColonyView {
     if (colony && state.routeSource) {
       const sb = buildingAtCell(colony, state.routeSource.x, state.routeSource.y);
       if (sb) {
-        const def = BUILDING_DEFS[sb.type];
+        const dims = footprintDimsFor(sb.type, sb.rotation);
         const gx = this.offX + sb.x * this.cell, gy = this.offY + sb.y * this.cell;
         ctx.strokeStyle = '#f9a825';
         ctx.lineWidth = 3;
-        ctx.strokeRect(gx - 2, gy - 2, def.footprintW * this.cell + 4, def.footprintH * this.cell + 4);
+        ctx.strokeRect(gx - 2, gy - 2, dims.w * this.cell + 4, dims.h * this.cell + 4);
         ctx.lineWidth = 1;
         ctx.font = `bold ${Math.max(10, this.cell * 0.9)}px sans-serif`;
         ctx.textAlign = 'left';
@@ -204,11 +233,13 @@ export class ColonyView {
     }
 
     // Geisterbild unter dem Cursor: Straßen-Einzelzelle bzw. Bau-Grundfläche.
-    if (colony && state.hoverCell && state.selectedTool === 'ROAD') {
+    if (colony && state.hoverCell && (state.selectedTool === 'ROAD' || state.selectedTool === 'RAIL')) {
       const hx = state.hoverCell.x, hy = state.hoverCell.y;
       const t = local.tiles[hy * w + hx];
-      const valid = level === tops[hy * w + hx] && t.water === 'NONE'
-        && !buildingAtCell(colony, hx, hy) && !roadAt(colony, hx, hy) && colony.ore >= ROAD_COST_ORE;
+      const bridgeOk = isBridgeableCell(local, hx, hy) ? canBridgeAt(local, hx, hy) : t.water === 'NONE';
+      const valid = level === tops[hy * w + hx] && bridgeOk
+        && !buildingAtCell(colony, hx, hy) && !roadAt(colony, hx, hy) && !railAt(colony, hx, hy)
+        && colony.ore >= (state.selectedTool === 'RAIL' ? RAIL_COST_ORE : ROAD_COST_ORE);
       const gx = this.offX + hx * this.cell, gy = this.offY + hy * this.cell;
       ctx.fillStyle = valid ? 'rgba(124,252,154,0.22)' : 'rgba(255,90,90,0.22)';
       ctx.fillRect(gx, gy, this.cell, this.cell);
@@ -221,13 +252,17 @@ export class ColonyView {
       const def = BUILDING_DEFS[type];
       if (def) {
         const hx = state.hoverCell.x, hy = state.hoverCell.y;
-        const cells = footprintCells(type, hx, hy);
-        const inBounds = hx >= 0 && hy >= 0 && hx + def.footprintW <= w && hy + def.footprintH <= h;
+        const rot = state.pendingRotation ?? 0;
+        const dims = footprintDimsFor(type, rot);
+        const cells = footprintCells(type, hx, hy, rot);
+        const inBounds = hx >= 0 && hy >= 0 && hx + dims.w <= w && hy + dims.h <= h;
         const levelOk = inBounds && cells.every((c) => tops[c.y * w + c.x] === level);
         const planetUnique = !(type === 'COLONY_CENTER' && state.colonyCenterExists);
-        const valid = inBounds && levelOk && planetUnique && canPlaceBuilding(colony, local, type, hx, hy);
+        const foundingOk = !state.foundingRequired || type === state.foundingRequired;
+        const valid = inBounds && levelOk && planetUnique && foundingOk
+          && canPlaceBuilding(colony, local, type, hx, hy, { planetHasCapital: state.colonyCenterExists, rotation: rot });
         const gx = this.offX + hx * this.cell, gy = this.offY + hy * this.cell;
-        const gw2 = def.footprintW * this.cell, gh2 = def.footprintH * this.cell;
+        const gw2 = dims.w * this.cell, gh2 = dims.h * this.cell;
         ctx.fillStyle = valid ? 'rgba(124,252,154,0.16)' : 'rgba(255,90,90,0.16)';
         ctx.fillRect(gx, gy, gw2, gh2);
         ctx.strokeStyle = valid ? 'rgba(124,252,154,0.9)' : 'rgba(255,90,90,0.9)';
@@ -242,7 +277,8 @@ export class ColonyView {
         // Gebäude stehen auf der Oberflächen-Ebene ihrer Ankerzelle.
         if (level !== tops[b.y * w + b.x]) continue;
         const px = this.offX + b.x * this.cell, py = this.offY + b.y * this.cell;
-        drawBuildingArt(ctx, b, px, py, this.cell);
+        if (isUnderConstruction(b)) drawConstructionArt(ctx, b, px, py, this.cell);
+        else drawBuildingArt(ctx, b, px, py, this.cell);
       }
       // Fahrzeuge auf den Straßen zwischen verbundenen Gebäuden.
       this.drawVehicles(ctx, local, colony, state.timeSec);
@@ -251,7 +287,8 @@ export class ColonyView {
       // NACH den Gebäuden zeichnen, sonst malt die Gebäude-Grafik es zu.
       const staffedSet = staffedBuildingIds(colony);
       for (const b of colony.buildings) {
-        const needsRoad = b.type !== 'POWER_PLANT' && b.type !== 'STORAGE' && b.type !== 'LOGISTICS_HUB' && b.type !== 'COLONY_CENTER';
+        if (isUnderConstruction(b)) continue; // Baustelle: kein Warn-Badge (Fortschritt zeigt die Baustelle selbst)
+        const needsRoad = b.type !== 'POWER_PLANT' && b.type !== 'STORAGE' && b.type !== 'LOGISTICS_HUB' && b.type !== 'COLONY_CENTER' && b.type !== 'OUTPOST';
         const needsWorkers = BUILDING_DEFS[b.type].populationUse > 0;
         if (!needsRoad && !needsWorkers) continue;
         const unstaffed = needsWorkers && !staffedSet.has(b.id);
@@ -259,7 +296,7 @@ export class ColonyView {
         if (!unstaffed && !unconnected) continue;
         if (level !== tops[b.y * w + b.x]) continue;
         const def = BUILDING_DEFS[b.type];
-        const bw = def.footprintW * this.cell;
+        const bw = footprintDimsFor(b.type, b.rotation).w * this.cell;
         const bx = this.offX + b.x * this.cell + bw;
         const by = this.offY + b.y * this.cell;
         const bs = Math.min(22, Math.max(10, this.cell * 1.15));
@@ -450,9 +487,70 @@ function basePad(ctx: CanvasRenderingContext2D, x: number, y: number, w: number,
   }
 }
 
-function drawBuildingArt(ctx: CanvasRenderingContext2D, b: PlacedBuilding, px: number, py: number, cell: number): void {
+/** Baustelle je Stufe: 0 Bodenplatten, 1 Grundgerüst (Pfosten+Balken), 2 Rohbau (Wand/Dach ohne Details) + Fortschrittsbalken. */
+function drawConstructionArt(ctx: CanvasRenderingContext2D, b: PlacedBuilding, px: number, py: number, cell: number): void {
   const def = BUILDING_DEFS[b.type];
-  const w = def.footprintW * cell, h = def.footprintH * cell;
+  const dims = footprintDimsFor(b.type, b.rotation);
+  const w = dims.w * cell, h = dims.h * cell;
+  const stage = constructionStage(b);
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(px + w / 2, py + h * 0.93, w * 0.48, h * 0.08, 0, 0, Math.PI * 2);
+  ctx.fill();
+  const X = (f: number): number => px + f * w;
+  const Y = (f: number): number => py + f * h;
+  basePad(ctx, X(0.02), Y(0.02), w * 0.96, h * 0.96);
+  if (stage === 0) {
+    // Bodenplatten: helle Platte je Zelle mit Fugen + Eckmarken
+    frect(ctx, X(0.08), Y(0.08), w * 0.84, h * 0.84, '#5b6b7a');
+    ctx.strokeStyle = 'rgba(20,28,36,0.8)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 1; i < dims.w; i++) { ctx.moveTo(X(0.08 + (0.84 * i) / dims.w), Y(0.08)); ctx.lineTo(X(0.08 + (0.84 * i) / dims.w), Y(0.92)); }
+    for (let j = 1; j < dims.h; j++) { ctx.moveTo(X(0.08), Y(0.08 + (0.84 * j) / dims.h)); ctx.lineTo(X(0.92), Y(0.08 + (0.84 * j) / dims.h)); }
+    ctx.stroke();
+    for (const [fx, fy] of [[0.1, 0.1], [0.9, 0.1], [0.1, 0.9], [0.9, 0.9]] as const) {
+      blob(ctx, X(fx), Y(fy), Math.max(1.5, w * 0.02), '#ffb454');
+    }
+  } else if (stage === 1) {
+    // Grundgerüst: Platte + Pfosten an den Ecken/Kanten + Rahmenbalken + Verstrebungen
+    frect(ctx, X(0.08), Y(0.08), w * 0.84, h * 0.84, '#4b5a68');
+    ctx.strokeStyle = '#aebfd0';
+    ctx.lineWidth = Math.max(1.5, w * 0.028);
+    ctx.strokeRect(X(0.14), Y(0.14), w * 0.72, h * 0.72);
+    ctx.lineWidth = Math.max(1, w * 0.016);
+    ctx.beginPath();
+    ctx.moveTo(X(0.14), Y(0.14)); ctx.lineTo(X(0.86), Y(0.86));
+    ctx.moveTo(X(0.86), Y(0.14)); ctx.lineTo(X(0.14), Y(0.86));
+    ctx.stroke();
+    for (const [fx, fy] of [[0.14, 0.14], [0.5, 0.14], [0.86, 0.14], [0.14, 0.5], [0.86, 0.5], [0.14, 0.86], [0.5, 0.86], [0.86, 0.86]] as const) {
+      frect(ctx, X(fx) - w * 0.018, Y(fy) - h * 0.018, w * 0.036, h * 0.036, '#78909c');
+    }
+    ctx.lineWidth = 1;
+  } else {
+    // Rohbau: Wandblock mit Dachplatte, dunkle Öffnung, keine Systeme/Details
+    frect(ctx, X(0.1), Y(0.1), w * 0.8, h * 0.8, '#546e7a');
+    frect(ctx, X(0.16), Y(0.16), w * 0.68, h * 0.68, '#607d8b');
+    frect(ctx, X(0.4), Y(0.62), w * 0.2, h * 0.24, '#263238'); // Toröffnung
+    frect(ctx, X(0.2), Y(0.22), w * 0.14, h * 0.12, '#37474f'); // Fensterrohbau
+    frect(ctx, X(0.66), Y(0.22), w * 0.14, h * 0.12, '#37474f');
+    hazardStrip(ctx, X(0.08), Y(0.93), w * 0.84, h * 0.035);
+  }
+  // Fortschrittsbalken (fertiger Anteil der Bauzeit)
+  const total = Math.max(1, def.buildDays);
+  const done = Math.min(1, Math.max(0, 1 - (b.constructionRemaining ?? 0) / total));
+  const bw = w * 0.8, bx = px + (w - bw) / 2, by = py + h - Math.max(4, h * 0.07);
+  ctx.fillStyle = 'rgba(10,15,28,0.85)';
+  ctx.fillRect(bx - 1, by - 1, bw + 2, Math.max(4, h * 0.07) + 2);
+  ctx.fillStyle = '#ffb454';
+  ctx.fillRect(bx, by, bw * done, Math.max(3, h * 0.07));
+}
+
+/** Exportiert für Vorschaubilder (Baumenü-Kacheln in der Kolonieverwaltung). */
+export function drawBuildingArt(ctx: CanvasRenderingContext2D, b: PlacedBuilding, px: number, py: number, cell: number): void {
+  const def = BUILDING_DEFS[b.type];
+  const dims = footprintDimsFor(b.type, b.rotation);
+  const w = dims.w * cell, h = dims.h * cell;
   // Bodenschatten unter der Grundfläche.
   ctx.fillStyle = 'rgba(0,0,0,0.3)';
   ctx.beginPath();
@@ -594,6 +692,23 @@ function drawBuildingArt(ctx: CanvasRenderingContext2D, b: PlacedBuilding, px: n
       blob(ctx, X(0.5), Y(0.22), Math.max(1, w * 0.03), '#22d3ee'); // Antennen-Spitze
       break;
     }
+    case 'OUTPOST': {
+      // Top-Down Außenposten: kleiner Kommandoposten (Silberkuppel mit
+      // Cyanring, Mast + zwei Ecklichter) — bewusst bescheidener als das
+      // Koloniezentrum (Goldring), aber gleiche Bau-Familie.
+      basePad(ctx, X(0.04), Y(0.04), w * 0.92, h * 0.92);
+      const ocx = X(0.5), ocy = Y(0.5);
+      frect(ctx, X(0.2), Y(0.2), w * 0.6, h * 0.6, '#546e7a');
+      blob(ctx, ocx, ocy, w * 0.24, '#90a4ae');
+      fring(ctx, ocx, ocy, w * 0.24, '#22d3ee', Math.max(1, w * 0.02));
+      blob(ctx, ocx, ocy, w * 0.06, '#263238');
+      blob(ctx, ocx, ocy, Math.max(1, w * 0.025), '#22d3ee');
+      frect(ctx, X(0.08), Y(0.08), w * 0.1, h * 0.1, '#37474f');
+      frect(ctx, X(0.82), Y(0.82), w * 0.1, h * 0.1, '#37474f');
+      blob(ctx, X(0.13), Y(0.13), Math.max(1, w * 0.02), '#22d3ee');
+      blob(ctx, X(0.87), Y(0.87), Math.max(1, w * 0.02), '#22d3ee');
+      break;
+    }
     case 'COLONY_CENTER': {
       // Top-Down Koloniezentrum (Hauptstadt): achteckige Kommandoplattform,
       // große Kuppel mit Goldring + Lichtreflex, Antennenmast mit Leuchte,
@@ -678,7 +793,12 @@ function drawBuildingArt(ctx: CanvasRenderingContext2D, b: PlacedBuilding, px: n
       ctx.lineWidth = 1;
       break;
     }
-    case 'HYDROPONICS': {
+    case 'HYDROPONICS':
+    case 'GEO_HYDRO':
+    case 'CLIMATE_GREENHOUSE':
+    case 'FARM':
+    case 'ALGAE_FARM':
+    case 'THERMAL_GREENHOUSE': {
       // Top-Down Gewächshaus: Glasdach, zwei Pflanzrinnen mit LED-Zeilen,
       // Wassertank-Rondell, Leitungen.
       basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
@@ -767,6 +887,33 @@ function drawBuildingArt(ctx: CanvasRenderingContext2D, b: PlacedBuilding, px: n
       blob(ctx, X(0.89), Y(0.75), w * 0.028, '#f59e0b');
       break;
     }
+    case 'RES_HOUSE':
+    case 'RES_APARTMENT':
+    case 'RES_TOWER':
+    case 'COM_KIOSK':
+    case 'COM_STORE':
+    case 'COM_MARKET':
+    case 'COM_MALL':
+    case 'IND_WORKSHOP':
+    case 'IND_COMPLEX':
+    case 'IND_HUB': {
+      // Zonengebäude (automatisch errichtet): farbcodierte Dachplatte je Zone,
+      // Fenster-/Panelraster deterministisch je Gebäude, Dachkante in Zonenfarbe.
+      const zoneColor = b.zone === 'COMMERCIAL' ? '#60a5fa' : b.zone === 'INDUSTRIAL' ? '#facc15' : '#4ade80';
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      frect(ctx, X(0.1), Y(0.1), w * 0.8, h * 0.8, '#5b6b7a');
+      frect(ctx, X(0.16), Y(0.16), w * 0.68, h * 0.68, '#6b7d8c');
+      for (let row = 0; row < 3; row++) for (let col = 0; col < 3; col++) {
+        if (hash01(b.id, col, row, 77) < 0.35) continue;
+        frect(ctx, X(0.22 + col * 0.2), Y(0.22 + row * 0.2), w * 0.13, h * 0.13, '#b3e5fc');
+      }
+      ctx.strokeStyle = zoneColor;
+      ctx.lineWidth = Math.max(1.5, w * 0.03);
+      ctx.strokeRect(X(0.1), Y(0.1), w * 0.8, h * 0.8);
+      ctx.lineWidth = 1;
+      blob(ctx, X(0.5), Y(0.5), Math.max(1.5, w * 0.045), zoneColor);
+      break;
+    }
   }
 }
 
@@ -800,6 +947,54 @@ function drawRoadCell(
   }
   // Kantenlicht oben (subtile 3D-Kante)
   frect(ctx, px, py, s, Math.max(1, s * 0.06), 'rgba(255,255,255,0.10)');
+}
+
+function bridgeAxis(x: number, y: number, transportSet: Set<string>): 'h' | 'v' {
+  return transportSet.has(`${x - 1},${y}`) || transportSet.has(`${x + 1},${y}`) ? 'h' : 'v';
+}
+
+/** Brückenfeld: Deck (Holz/Stahl) quer über Wasser/Schlucht mit Stützen an den Enden. */
+function drawBridgeCell(
+  ctx: CanvasRenderingContext2D, x: number, y: number, px: number, py: number, s: number,
+  transportSet: Set<string>, isRail: boolean,
+): void {
+  const horiz = bridgeAxis(x, y, transportSet) === 'h';
+  const deck = isRail ? '#6b7280' : '#8a6a48';
+  const edge = isRail ? '#cfd6df' : '#a8825c';
+  if (horiz) {
+    frect(ctx, px, py + s * 0.3, s, s * 0.4, deck);
+    frect(ctx, px, py + s * 0.3, s, Math.max(1, s * 0.08), edge);
+    frect(ctx, px, py + s * 0.62, s, Math.max(1, s * 0.08), edge);
+    frect(ctx, px + s * 0.22, py + s * 0.16, Math.max(2, s * 0.1), s * 0.68, 'rgba(35,26,18,0.9)');
+    frect(ctx, px + s * 0.68, py + s * 0.16, Math.max(2, s * 0.1), s * 0.68, 'rgba(35,26,18,0.9)');
+    if (isRail) for (let i = 0; i < 3; i++) frect(ctx, px + s * (0.2 + i * 0.3), py + s * 0.34, Math.max(1, s * 0.07), s * 0.32, '#3f4650');
+  } else {
+    frect(ctx, px + s * 0.3, py, s * 0.4, s, deck);
+    frect(ctx, px + s * 0.3, py, Math.max(1, s * 0.08), s, edge);
+    frect(ctx, px + s * 0.62, py, Math.max(1, s * 0.08), s, edge);
+    frect(ctx, px + s * 0.16, py + s * 0.22, s * 0.68, Math.max(2, s * 0.1), 'rgba(35,26,18,0.9)');
+    frect(ctx, px + s * 0.16, py + s * 0.68, s * 0.68, Math.max(2, s * 0.1), 'rgba(35,26,18,0.9)');
+    if (isRail) for (let i = 0; i < 3; i++) frect(ctx, px + s * 0.34, py + s * (0.2 + i * 0.3), s * 0.32, Math.max(1, s * 0.07), '#3f4650');
+  }
+}
+
+/** Schienenfeld auf Land: Schotterbett + zwei Stahlschienen + Schwellen in Fahrtrichtung. */
+function drawRailCell(
+  ctx: CanvasRenderingContext2D, x: number, y: number, px: number, py: number, s: number,
+  transportSet: Set<string>,
+): void {
+  const horiz = bridgeAxis(x, y, transportSet) === 'h';
+  if (horiz) {
+    frect(ctx, px, py + s * 0.28, s, s * 0.44, '#3a3f47');
+    for (let i = 0; i < 3; i++) frect(ctx, px + s * (0.14 + i * 0.3), py + s * 0.3, Math.max(1, s * 0.08), s * 0.4, '#57534a');
+    frect(ctx, px, py + s * 0.38, s, Math.max(1, s * 0.07), '#cfd6df');
+    frect(ctx, px, py + s * 0.55, s, Math.max(1, s * 0.07), '#cfd6df');
+  } else {
+    frect(ctx, px + s * 0.28, py, s * 0.44, s, '#3a3f47');
+    for (let i = 0; i < 3; i++) frect(ctx, px + s * 0.3, py + s * (0.14 + i * 0.3), s * 0.4, Math.max(1, s * 0.08), '#57534a');
+    frect(ctx, px + s * 0.38, py, Math.max(1, s * 0.07), s, '#cfd6df');
+    frect(ctx, px + s * 0.55, py, Math.max(1, s * 0.07), s, '#cfd6df');
+  }
 }
 
 /** Tor-Marker an einer Rand-Straßenzelle: Cyan-Ring + Pfeil nach außen. */

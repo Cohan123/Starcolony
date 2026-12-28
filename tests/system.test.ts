@@ -42,3 +42,20 @@ describe('Sonnensystem', () => {
     expect(planetSeedString('s', 3)).toBe('s:planet:3');
   });
 });
+
+describe('Test-Seed ALLE-TYPEN', () => {
+  it('enthält je einen landbaren Planeten aller sechs Typen (Adapter-Klassifikation)', () => {
+    const s = generateStarSystem('ALLE-TYPEN');
+    expect(s.planets).toHaveLength(6);
+    expect(s.planets.every((p) => p.landable)).toBe(true);
+    const kinds = s.planets.map((p) => planetToWorldParams(p).planetKind);
+    expect(new Set(kinds)).toEqual(new Set(['LAVA', 'DESERT', 'EARTH_LIKE', 'OCEAN', 'ROCKY', 'ICE']));
+  });
+
+  it('ist deterministisch (gleicher Seed = gleiches System)', () => {
+    expect(generateStarSystem('ALLE-TYPEN')).toEqual(generateStarSystem('ALLE-TYPEN'));
+    // Auch kleingeschrieben löst der Test-Seed aus (Gleichheit der Klassifikation, nicht der Namen):
+    const lower = generateStarSystem('alle-typen');
+    expect(new Set(lower.planets.map((p) => planetToWorldParams(p).planetKind))).toEqual(new Set(['LAVA', 'DESERT', 'EARTH_LIKE', 'OCEAN', 'ROCKY', 'ICE']));
+  });
+});

@@ -3,7 +3,7 @@ import { generateWorld } from '../src/worldgen/generator';
 import { POCKET_REGION } from '../src/worldgen/params';
 import { expandLandingTile, landingSuitability, type LocalMap } from '../src/local/localMap';
 import {
-  newColony, placeBuilding, placeRoad, tickColony, energyBalance, BUILDING_DEFS,
+  newColony, placeBuilding, placeRoad, tickColony, energyBalance, BUILDING_DEFS, START_ORE, finishConstruction,
   type ColonyState, type PlacedBuilding,
 } from '../src/colony/simulation';
 import {
@@ -120,7 +120,7 @@ describe('Kolonie-Simulation', () => {
     expect(land).toBeTruthy();
     const res = placeBuilding(colony, local, 'POWER_PLANT', land.x, land.y);
     expect(res.ok).toBe(true);
-    expect(colony.ore).toBe(120 - BUILDING_DEFS.POWER_PLANT.costOre);
+    expect(colony.ore).toBe(START_ORE - BUILDING_DEFS.POWER_PLANT.costOre);
     const again = placeBuilding(colony, local, 'STORAGE', land.x, land.y);
     expect(again.ok).toBe(false);
     if (!again.ok) expect(again.error).toBe('OCCUPIED');
@@ -164,6 +164,7 @@ describe('Kolonie-Simulation', () => {
         connectViaRoads(colony, local, r.building, facBuilding);
         if (powerRes.ok) connectViaRoads(colony, local, r.building, powerRes.building);
       }
+      finishConstruction(colony); // fertig -> Mine/Fabrik/Kraftwerk arbeiten ab Tag 1
       const beforeOre = colony.ore;
       const beforeGoods = colony.goods;
       const report = tickColony(colony, local);
@@ -179,6 +180,7 @@ describe('Kolonie-Simulation', () => {
     const land = findAnchor(local, 4, 4, [], () => true)!;
     expect(land).toBeTruthy();
     expect(placeBuilding(colony, local, 'FACTORY', land.x, land.y).ok).toBe(true);
+    finishConstruction(colony); // fertig (besetzt) -> Energieverbrauch zählt
     const goodsBefore = colony.goods;
     const report = tickColony(colony, local);
     expect(report.energyNet).toBeLessThan(0);

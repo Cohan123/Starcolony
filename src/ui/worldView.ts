@@ -1,15 +1,24 @@
-import { BIOME_COLORS } from '../worldgen/biomes';
 import type { GeneratedWorld } from '../worldgen/generator';
 import { landingSuitability } from '../local/localMap';
-import { drawTerrainTiles, stackForBiome, WATER_STACK } from './tileset';
+import { drawTerrainTiles, stackForBiome, WATER_STACK, biomeBaseColor } from './tileset';
 import { GridCamera } from './camera';
 import { planetRoutes, routeSeed, type PlanetColony } from '../planet/planetNetwork';
 import { shuttlePose } from './vehicles';
+
+export type HydrologyOverlay = 'off' | 'accumulation' | 'network' | 'flow';
 
 export interface WorldViewState {
   selectedTile: number | null;
   hoverTile: number | null;
   showSuitability: boolean;
+  /** Hydrologie-Debug: Wärme (Accumulation), Netz (Strahler/Breite) oder Pfeile (Fließrichtung). */
+  hydrologyOverlay?: HydrologyOverlay;
+  /** Filter: Einflussgebiete (3×3) anzeigen (Default an). */
+  showInfluence?: boolean;
+  /** Filter: Kolonie-Marker anzeigen (Default an). */
+  showColonies?: boolean;
+  /** Filter: Handelsrouten anzeigen (Default an). */
+  showRoutes?: boolean;
   /** Tile der gegründeten Kolonie (Symbol auf der Karte) oder null. */
   colonyTile: number | null;
   /** Alle Kolonien des Spielstands (Routen + Torstationen). */
@@ -35,6 +44,58 @@ export class WorldView {
   resetCamera(): void { this.camera.reset(); }
   getZoom(): number { return this.camera.getZoom(); }
 
+  /** Flüsse als durchgehende Linien entlang der Fließrichtung (Hydrologie) bzw. zum Nachbarn (Altstände). */
+  private drawRiverLines(ctx: CanvasRenderingContext2D, world: GeneratedWorld, colorFor: (i: number) => string, mask?: Uint8Array): void {
+    const { width: w, height: h } = world.fields;
+    const hy = world.hydrology;
+    const center = (i: number): [number, number] => [
+      this.offX + ((i % w) + 0.5) * this.cell,
+      this.offY + (Math.floor(i / w) + 0.5) * this.cell,
+    ];
+    interface Seg { x1: number; y1: number; x2: number; y2: number; lw: number; color: string }
+    const segs: Seg[] = [];
+    const srcMask = mask ?? world.river;
+    for (let i = 0; i < w * h; i++) {
+      if (!srcMask[i]) continue;
+      const wf = hy ? hy.riverWidth[i] : 1;
+      const lw = Math.min(this.cell * 0.6, Math.max(1, this.cell * (0.16 + 0.09 * wf)));
+      const [x1, y1] = center(i);
+      if (hy) {
+        const tgt = hy.flowDir[i];
+        if (tgt >= 0) {
+          const [x2, y2] = center(tgt);
+          segs.push({ x1, y1, x2, y2, lw, color: colorFor(i) });
+        }
+      } else {
+        const x = i % w, y = Math.floor(i / w);
+        for (const [dx, dy] of [[1, 0], [0, 1]] as const) {
+          const nx = x + dx, ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+          const ni = ny * w + nx;
+          if (!srcMask[ni] && !world.lake[ni]) continue;
+          const [x2, y2] = center(ni);
+          segs.push({ x1, y1, x2, y2, lw, color: colorFor(i) });
+        }
+      }
+    }
+    if (!segs.length) return;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    // Dunkle Unterlage (Flussbett-Lesbarkeit auf hellem Gelände), dann farbige Linie.
+    for (const pass of [0, 1]) {
+      for (const s of segs) {
+        ctx.strokeStyle = pass === 0 ? 'rgba(18,52,94,0.55)' : s.color;
+        ctx.lineWidth = pass === 0 ? s.lw * 1.7 : s.lw;
+        ctx.beginPath();
+        ctx.moveTo(s.x1, s.y1);
+        ctx.lineTo(s.x2, s.y2);
+        ctx.stroke();
+      }
+    }
+    ctx.lineWidth = 1;
+    ctx.lineCap = 'butt';
+  }
+
   draw(ctx: CanvasRenderingContext2D, world: GeneratedWorld, state: WorldViewState): void {
     const W = ctx.canvas.width, H = ctx.canvas.height;
     const { width: w, height: h } = world.fields;
@@ -54,13 +115,13 @@ export class WorldView {
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
         const i = y * w + x;
-        ctx.fillStyle = BIOME_COLORS[world.biomes[i]];
+        ctx.fillStyle = biomeBaseColor(world.biomes[i], world.params.planetKind);
         ctx.fillRect(this.offX + x * this.cell, this.offY + y * this.cell, this.cell, this.cell);
       }
     }
     drawTerrainTiles(ctx, {
       width: w, height: h, cell: this.cell, offX: this.offX, offY: this.offY,
-      stacks: world.biomes.map((b, i) => (world.lake[i] ? WATER_STACK : stackForBiome(b))),
+      stacks: world.biomes.map((b, i) => (world.lake[i] ? WATER_STACK : stackForBiome(b, world.params.planetKind))),
     });
     if (state.showSuitability) {
       for (let i = 0; i < w * h; i++) {
@@ -70,13 +131,56 @@ export class WorldView {
         ctx.fillRect(this.offX + (i % w) * this.cell, this.offY + Math.floor(i / w) * this.cell, this.cell, this.cell);
       }
     }
-    // Flüsse/Seen als blaue Markierung über dem Biom.
-    ctx.fillStyle = 'rgba(80,180,255,0.85)';
-    for (let i = 0; i < w * h; i++) {
-      if (!world.river[i] && !world.lake[i]) continue;
-      const x = i % w, y = Math.floor(i / w);
-      const px = this.offX + x * this.cell, py = this.offY + y * this.cell;
-      ctx.fillRect(px + this.cell * 0.3, py + this.cell * 0.3, Math.max(1, this.cell * 0.4), Math.max(1, this.cell * 0.4));
+    // Hydrologie-Debug-Overlay (Heatmap / Strahler-Netz / Fließpfeile).
+    const hy = world.hydrology;
+    const overlay = state.hydrologyOverlay ?? 'off';
+    if (hy && overlay === 'accumulation') {
+      for (let i = 0; i < w * h; i++) {
+        const a = hy.flowAccumulation[i];
+        if (a <= 1) continue;
+        const alpha = Math.min(0.85, 0.15 + (Math.log10(a) / 3) * 0.7);
+        ctx.fillStyle = `rgba(56,189,248,${alpha.toFixed(2)})`;
+        const x = i % w, y = Math.floor(i / w);
+        ctx.fillRect(this.offX + x * this.cell, this.offY + y * this.cell, this.cell, this.cell);
+      }
+    } else if (hy && overlay === 'network') {
+      const palette = ['#38bdf8', '#22d3ee', '#a78bfa', '#f472b6', '#fb923c'];
+      this.drawRiverLines(ctx, world, (i) => palette[Math.min(palette.length - 1, Math.max(0, hy.streamOrder[i] - 1))]);
+    } else if (hy && overlay === 'flow' && this.cell >= 5) {
+      ctx.strokeStyle = 'rgba(186,230,253,0.75)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let i = 0; i < w * h; i++) {
+        const t = hy.flowDir[i];
+        if (t < 0 || world.biomes[i] === 'OCEAN') continue;
+        const cx = this.offX + ((i % w) + 0.5) * this.cell;
+        const cy = this.offY + (Math.floor(i / w) + 0.5) * this.cell;
+        const tx = this.offX + ((t % w) + 0.5) * this.cell;
+        const ty = this.offY + (Math.floor(t / w) + 0.5) * this.cell;
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + (tx - cx) * 0.45, cy + (ty - cy) * 0.45);
+      }
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+    // Flüsse/Seen als blaue Markierung über dem Biom (im Overlay-Modus
+    // übernehmen Heatmap/Netz/Pfeile; Breite aus der Hydrologie, falls da).
+    if (overlay === 'off') {
+      // Seen homogen als Wasserflächen über die Textur legen (gefroren auf Eisplaneten blass-eisig).
+      for (let i = 0; i < w * h; i++) {
+        if (!world.lake[i]) continue;
+        ctx.fillStyle = hy?.frozenWater?.[i] ? 'rgba(170,215,245,0.7)' : 'rgba(29,78,137,0.55)';
+        ctx.fillRect(this.offX + (i % w) * this.cell, this.offY + Math.floor(i / w) * this.cell, this.cell, this.cell);
+      }
+      // Flüsse als durchgehende Linien entlang der Fließrichtung (gefroren = blass).
+      this.drawRiverLines(ctx, world, (i) => (hy?.frozenWater?.[i] ? 'rgba(190,225,250,0.95)' : 'rgba(74,168,232,0.95)'));
+      // Trockengräben (Wüste) und Lavaflüsse (Lava) sind Geländemerkmale, keine Gewässer.
+      if (hy?.dryChannels?.some((v) => v)) {
+        this.drawRiverLines(ctx, world, () => 'rgba(146,108,62,0.9)', hy.dryChannels);
+      }
+      if (hy?.lavaFlows?.some((v) => v)) {
+        this.drawRiverLines(ctx, world, () => 'rgba(255,110,40,0.95)', hy.lavaFlows);
+      }
     }
     // Vulkane (orange) und Peaks (weiß) — nur wenn Zellen groß genug sind.
     if (this.cell >= 3) {
@@ -96,10 +200,27 @@ export class WorldView {
       }
     }
 
+    // Einflussgebiete der Kolonien (3×3 um ihr Landetile, gelb markiert).
+    if (state.planetColonies?.length && state.showInfluence !== false) {
+      ctx.fillStyle = 'rgba(250,204,21,0.30)';
+      ctx.strokeStyle = 'rgba(250,204,21,0.9)';
+      ctx.lineWidth = 1;
+      for (const c of state.planetColonies) {
+        const ix0 = Math.max(0, c.tileX - 1), iy0 = Math.max(0, c.tileY - 1);
+        const ix1 = Math.min(w - 1, c.tileX + 1), iy1 = Math.min(h - 1, c.tileY + 1);
+        const rx = this.offX + ix0 * this.cell, ry = this.offY + iy0 * this.cell;
+        const rw = (ix1 - ix0 + 1) * this.cell, rh = (iy1 - iy0 + 1) * this.cell;
+        ctx.fillRect(rx, ry, rw, rh);
+        ctx.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1);
+      }
+      ctx.lineWidth = 1;
+    }
+
     // Kolonie-Symbole an den Landeplätzen (Rhombus mit Kern; Flagge + Label
     // bei ausreichender Zellgröße), unabhängig von Auswahl/Hover.
     // Mehrere Kolonien: aktive Kolonie mit Flagge/Label, übrige als Rhombus.
     const colonyTiles: Array<{ tile: number; active: boolean; capital: boolean }> = [];
+    if (state.showColonies === false) colonyTiles.length = 0;
     const seenTiles = new Set<number>();
     if (state.planetColonies?.length) {
       for (const c of state.planetColonies) {
@@ -189,7 +310,7 @@ export class WorldView {
     };
     // Handelsrouten zwischen Tor-Kolonien (Bögen) + Torstationen.
     // Muss vor Hover/Auswahl stehen, damit die Markierungen lesbar bleiben.
-    if (state.planetColonies && state.planetColonies.length) {
+    if (state.planetColonies && state.planetColonies.length && state.showRoutes !== false) {
       const routes = planetRoutes(state.planetColonies, w, h);
       for (const route of routes) {
         ctx.strokeStyle = 'rgba(34,211,238,0.75)';

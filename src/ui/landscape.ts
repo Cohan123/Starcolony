@@ -106,6 +106,10 @@ export function decorForCell(tile: LocalTile, rand: number, hasWaterNeighbor: bo
       if (tile.temperature >= 38 && rand < 0.48) return 'pine';
       return null;
     }
+    case 'LAVA': {
+      if (rand < 0.3) return 'rock';
+      return null; // flüssige Lavafelder: keine Vegetation
+    }
     case 'OCEAN':
       return null;
   }

@@ -1,4 +1,4 @@
-import { Rng, randomSeedString } from './core/rng';
+import { Rng, randomSeedString, hashStringToUint32 } from './core/rng';
 import {
   newGame, enterPlanet, landAt, serializeGame, deserializeGame, deserializeWorld,
   activeColony, syncLegacyFields, type GameState,
@@ -11,23 +11,35 @@ import { landingSuitability } from './local/localMap';
 import {
   BUILDING_DEFS, placeBuilding, removeBuilding, tickColony,
   energyBalance, housingCapacity, buildingAtCell, footprintCells,
-  placeRoad, removeRoad, roadAt, roadComponents, ROAD_COST_ORE,
+  placeRoad, placeRail, railAt, railList, RAIL_COST_ORE, removeRoad, roadAt, roadComponents, ROAD_COST_ORE,
   dailyBalance, foodOf, routingOf, hasLogisticsHub, staffingSummary, isStaffed, addManualRoute, removeManualRoute, manualRoutes,
+  foundingRequiredFor, buildingStatus, colonyNotifications, foodSupplyInfo, RESEARCH_DEFS, hasResearch, BASE_STORAGE_CAPACITY, isUnderConstruction, rotateQuarterTurns, findFreeBuildSpot, storageCapacity, footprintDimsFor, satisfactionOf, colonyDisplayName, setColonyName,
   type BuildingType,
 } from './colony/simulation';
 import { SystemView } from './ui/systemView';
-import { WorldView } from './ui/worldView';
-import { ColonyView } from './ui/colonyView';
+import { WorldView, type HydrologyOverlay } from './ui/worldView';
+import { ColonyView, drawBuildingArt } from './ui/colonyView';
+import { OrbitView3D } from './ui/orbitView3d';
+import { SystemView3D, planetTextureSeed } from './ui/systemView3d';
 import { loadTilesets } from './ui/tileset';
 import { decorForCell, hash01, landscapeProfile, type DecorKind } from './ui/landscape';
 import { levelLabel, topLevelForTile } from './ui/zlevels';
 import { arrowPanDelta, speedIntervalMs } from './ui/camera';
 import { oreTierFor, ORE_TIER_LABELS_DE } from './ui/resources';
 import { refreshPlanetNetwork, planetRoutes, gateAnchors, applyPlanetTrade, planetHasColonyCenter, type PlanetColony } from './planet/planetNetwork';
-import { hasRoadPath } from './ui/vehicles';
+import { hasRoadPath, advanceVehicleClock } from './ui/vehicles';
+import {
+  classifyPlanetKind, computeZoneDemand, developZones, setZone, zoneAt, zoneDevelopmentHint,
+  PLANET_FOOD_BUILDING, PLANET_ZONE_MODIFIERS, zoneList, ZONE_TYPES,
+  ZONE_LABELS_DE, type ZoneType,
+} from './colony/zones';
+import {
+  ORBITAL_DEFS, buildOrbitalStructure, capitalColonyOf, removeOrbitalStructure, structuresForPlanet,
+  SOLAR_ENERGY_BONUS, STATION_GOODS_PER_DAY, type OrbitalBuildingType,
+} from './orbit/orbital';
 
-type ViewName = 'system' | 'world' | 'colony';
-type Tool = BuildingType | 'ROAD' | 'ROUTE' | 'DEMOLISH';
+type ViewName = 'system' | 'orbit' | 'world' | 'colony'; // 'colony' (lokale Karte) ist im Experiment nur noch Dormant-Code, keine Navigation mehr dorthin
+type Tool = BuildingType | 'INFO' | 'ROAD' | 'RAIL' | 'ROUTE' | 'DEMOLISH' | 'ZONE_RESIDENTIAL' | 'ZONE_COMMERCIAL' | 'ZONE_INDUSTRIAL' | 'ZONE_CLEAR';
 
 const SAVE_KEY = 'starcolony-save-v1';
 
@@ -56,12 +68,50 @@ class App {
   private selectedTile: number | null = null;
   private hoverTile: number | null = null;
   private showSuitability = false;
+  private showInfluence = true;
+  private showColonies = true;
+  private showRoutes = true;
+  private hydrologyOverlay: HydrologyOverlay = 'off';
   private showResourceOverlay = false;
-  private tool: Tool = 'POWER_PLANT';
+  private tool: Tool = 'INFO';
+  /** Bau-Rotation in Vierteldrehungen (R-Taste), gilt für die nächste Platzierung. */
+  private pendingRotation = 0;
+  /** Gebäude-Statusfenster (geöffnetes Gebäude) bzw. Meldungsfenster. */
+  private selectedBuildingId: number | null = null;
+  private notificationsOpen = false;
+  /** IDs bereits gelesener Meldungen (Kopfleisten-Zähler zählt Ungelesene). */
+  private readNotificationIds = new Set<string>();
+  /** Kolonieverwaltung (Modal auf der Planetenoberfläche) geöffnet. */
+  private managementOpen = false;
+  private helpOpen = false;
+  private researchOpen = false;
+  private buildPopupCategory: number | null = null;
+  private buildSearch = '';
+  private selectedOrbitalId: number | null = null;
+  private selectedColonyOrbitIndex: number | null = null;
+  private orbitHitboxes: Array<{ x: number; y: number; id: number }> = [];
+  private orbit3d: OrbitView3D | null = null;
+  private orbit3dFailed = false;
+  private orbit3dVisible = false;
+  private lastOrbitFrameMs = 0;
+  private system3d: SystemView3D | null = null;
+  private system3dFailed = false;
+  private system3dVisible = false;
+  private lastSystemFrameMs = 0;
+  /** Anzeige-Schalter der 3D-Systemansicht (Labels/Bahnen/vergrößerte Planeten). */
+  private systemShowLabels = true;
+  private systemShowOrbits = true;
+  private systemEnlargedPlanets = true;
+  /** Planet des laufenden Fokus-/Zoom-Übergangs (für die Ankunfts-Übergabe an die Orbitalansicht). */
+  private system3dFlyPlanetId: number | null = null;
+  /** Rückweg: aus der Orbitalansicht herauszoomen → zurück ins Sonnensystem (fokussiert). */
+  private orbitZoomOutPending = false;
   private routeSourceId: number | null = null;
   private routeSourceCell: { x: number; y: number } | null = null;
   private hoverCell: { x: number; y: number } | null = null;
   private autoplay = false;
+  /** Anzeigezeit der Fahrzeuge/Shuttles; steht bei Pause still (s. advanceVehicleClock). */
+  private vehicleTimeSec = 0;
   private autoTimer: number | null = null;
   private colonyMsg = '';
 
@@ -77,9 +127,16 @@ class App {
     // Oberflächen-Sheets laden; bis dahin zeichnen die Views Farbflächen.
     loadTilesets(() => this.draw());
     // Animations-Schleife für Fahrzeuge/Shuttles (nur Welt-/Kolonieansicht, ~30 fps).
+    // Die Fahrzeug-Uhr läuft nur mit der Spielgeschwindigkeit (Pause = Stillstand).
     let lastFrame = 0;
+    let lastAnimNow: number | null = null;
     const animLoop = (now: number): void => {
-      if ((this.view === 'colony' || this.view === 'world') && now - lastFrame > 33) {
+      if (lastAnimNow !== null) {
+        const dt = Math.min(0.25, Math.max(0, (now - lastAnimNow) / 1000));
+        this.vehicleTimeSec = advanceVehicleClock(this.vehicleTimeSec, dt, this.speedLevel);
+      }
+      lastAnimNow = now;
+      if ((this.view === 'colony' || this.view === 'world' || this.view === 'orbit' || this.view === 'system') && now - lastFrame > 33) {
         lastFrame = now;
         this.draw();
       }
@@ -95,6 +152,10 @@ class App {
       btn.addEventListener('click', () => {
         const v = btn.dataset.view as ViewName;
         if (btn.disabled) return;
+        // Zurück ins Sonnensystem → fokussiert auf den markierten Planeten.
+        if (v === 'system' && this.view === 'orbit' && this.selectedPlanetId !== null) {
+          this.system3d?.focusPlanet(this.selectedPlanetId);
+        }
         this.view = v;
         this.refresh();
       });
@@ -103,16 +164,31 @@ class App {
     this.canvas.addEventListener('mousemove', (ev) => this.onMouseMove(ev));
     this.canvas.addEventListener('mousedown', (ev) => this.onMouseDown(ev));
     this.canvas.addEventListener('mouseup', (ev) => this.onMouseUp(ev));
+    // Rechtsklick-Pan in Welt-/Bauplatzansicht: Browser-Kontextmenü unterdrücken.
+    this.canvas.addEventListener('contextmenu', (ev) => {
+      if (this.view === 'world' || this.view === 'colony') ev.preventDefault();
+    });
     this.canvas.addEventListener('click', (ev) => this.onClick(ev));
     this.canvas.addEventListener('wheel', (ev) => this.onWheel(ev), { passive: false });
     this.canvas.addEventListener('dblclick', () => this.resetZoom());
     document.addEventListener('keydown', (ev) => this.onKeyDown(ev));
 
-    el<HTMLSelectElement>('colony-select').addEventListener('change', (ev) => {
-      this.selectColony(Number((ev.target as HTMLSelectElement).value));
-    });
     el<HTMLButtonElement>('btn-save').addEventListener('click', () => this.saveGame());
     el<HTMLButtonElement>('btn-load').addEventListener('click', () => this.loadGame());
+    document.querySelectorAll<HTMLButtonElement>('[data-top-speed]').forEach((btn) =>
+      btn.addEventListener('click', () => this.setSpeed(Number(btn.dataset.topSpeed))));
+    document.getElementById('btn-top-tick')?.addEventListener('click', () => this.doTick());
+    document.getElementById('btn-top-notifications')?.addEventListener('click', () => {
+      this.selectedBuildingId = null;
+      this.notificationsOpen = true;
+      this.renderModal();
+    });
+    document.getElementById('btn-help')?.addEventListener('click', () => {
+      this.helpOpen = true;
+      this.selectedBuildingId = null;
+      this.notificationsOpen = false;
+      this.renderModal();
+    });
     el<HTMLInputElement>('file-load').addEventListener('change', (ev) => this.loadFromFile(ev));
   }
 
@@ -128,6 +204,8 @@ class App {
   private panStart: { x: number; y: number } | null = null;
   private panLast: { x: number; y: number } | null = null;
   private panMoved = false;
+  /** Maustaste des laufenden Pan-Drags (0 = links, 2 = rechts). */
+  private panButton: number | null = null;
   private suppressClick = false;
 
   private activeCamera(): { zoomAt(px: number, py: number, f: number): void; panBy(dx: number, dy: number): void; resetCamera(): void } | null {
@@ -164,9 +242,13 @@ class App {
     const inBtn = document.getElementById('btn-zoom-in');
     const outBtn = document.getElementById('btn-zoom-out');
     const resetBtn = document.getElementById('btn-zoom-reset');
-    inBtn?.addEventListener('click', () => this.zoomAtCenter(1.4));
-    outBtn?.addEventListener('click', () => this.zoomAtCenter(1 / 1.4));
-    resetBtn?.addEventListener('click', () => this.resetZoom());
+    const updZoom = () => {
+      const s = document.getElementById('zoom-level');
+      if (s) s.textContent = `×${this.worldView.getZoom().toFixed(1)}`;
+    };
+    inBtn?.addEventListener('click', () => { this.zoomAtCenter(1.4); updZoom(); });
+    outBtn?.addEventListener('click', () => { this.zoomAtCenter(1 / 1.4); updZoom(); });
+    resetBtn?.addEventListener('click', () => { this.resetZoom(); updZoom(); });
   }
 
   private wheelAcc = 0;
@@ -212,9 +294,13 @@ class App {
 
   // --- Straßen malen (Drag statt Schwenk, solange ROAD gewählt ist) ---
   private roadDrag = false;
+  private zoneDrag = false;
+  private lastZoneCell: { x: number; y: number } | null = null;
+  private zonePaintedCount = 0;
+  private zoneFail: 'level' | null = null;
   private lastRoadCell: { x: number; y: number } | null = null;
   private roadPlacedCount = 0;
-  private roadFail: 'ore' | 'level' | null = null;
+  private roadFail: 'ore' | 'level' | 'bridge' | null = null;
 
   private tryPlaceRoadCell(cx: number, cy: number): void {
     if (this.roadFail === 'ore' || !this.state.local || !this.state.colony) return;
@@ -224,9 +310,12 @@ class App {
       this.roadFail = this.roadFail ?? 'level';
       return;
     }
-    const res = placeRoad(this.state.colony, local, cx, cy);
+    const res = this.tool === 'RAIL'
+      ? placeRail(this.state.colony, local, cx, cy)
+      : placeRoad(this.state.colony, local, cx, cy);
     if (res.ok) this.roadPlacedCount++;
     else if (res.error === 'INSUFFICIENT_ORE') this.roadFail = 'ore';
+    else if (res.error === 'BRIDGE_TOO_LONG') this.roadFail = 'bridge';
   }
 
   private paintRoadTo(px: number, py: number): void {
@@ -253,9 +342,79 @@ class App {
     this.lastRoadCell = cell;
   }
 
+  private zoneTypeForTool(): ZoneType | null | undefined {
+    switch (this.tool) {
+      case 'ZONE_RESIDENTIAL': return 'RESIDENTIAL';
+      case 'ZONE_COMMERCIAL': return 'COMMERCIAL';
+      case 'ZONE_INDUSTRIAL': return 'INDUSTRIAL';
+      case 'ZONE_CLEAR': return null;
+      default: return undefined;
+    }
+  }
+
+  private tryPaintZoneCell(cx: number, cy: number): void {
+    if (!this.state.local || !this.state.colony) return;
+    const local = this.state.local;
+    if (cx < 0 || cy < 0 || cx >= local.width || cy >= local.height) return;
+    if (topLevelForTile(local.tiles[cy * local.width + cx]) !== this.colonyView.getLevel()) {
+      this.zoneFail = 'level';
+      return;
+    }
+    const zt = this.zoneTypeForTool();
+    if (zt === undefined) return;
+    const res = setZone(this.state.colony, local, cx, cy, zt);
+    if (res.ok) this.zonePaintedCount++;
+  }
+
+  private paintZoneTo(px: number, py: number): void {
+    if (!this.state.local) return;
+    const cell = this.colonyView.cellAt(px, py, this.state.local);
+    if (!cell) return;
+    if (!this.lastZoneCell) {
+      this.tryPaintZoneCell(cell.x, cell.y);
+      this.lastZoneCell = cell;
+      return;
+    }
+    let { x, y } = this.lastZoneCell;
+    const dx = Math.abs(cell.x - x), dy = -Math.abs(cell.y - y);
+    const sx = x < cell.x ? 1 : -1, sy = y < cell.y ? 1 : -1;
+    let err = dx + dy;
+    for (;;) {
+      this.tryPaintZoneCell(x, y);
+      if (x === cell.x && y === cell.y) break;
+      const e2 = 2 * err;
+      if (e2 >= dy) { err += dy; x += sx; }
+      if (e2 <= dx) { err += dx; y += sy; }
+    }
+    this.lastZoneCell = cell;
+  }
+
   private onMouseDown(ev: MouseEvent): void {
+    // Rechte Maustaste: Karte in der Planetenoberflächen- und Bauplatzansicht
+    // schwenken (gleicher Pan wie mit links, unabhängig vom aktiven Werkzeug).
+    if (ev.button === 2) {
+      if ((this.view === 'world' || this.view === 'colony') && this.activeCamera()) {
+        const pos = this.canvasPos(ev);
+        this.panStart = pos;
+        this.panLast = pos;
+        this.panMoved = false;
+        this.panButton = 2;
+        ev.preventDefault();
+      }
+      return;
+    }
     if (ev.button !== 0) return;
-    if (this.tool === 'ROAD' && this.view === 'colony' && this.state.local && this.state.colony) {
+    if (this.zoneTypeForTool() !== undefined && this.view === 'colony' && this.state.local && this.state.colony) {
+      const pos = this.canvasPos(ev);
+      this.zoneDrag = true;
+      this.zonePaintedCount = 0;
+      this.zoneFail = null;
+      this.lastZoneCell = null;
+      this.paintZoneTo(pos.x, pos.y);
+      this.draw();
+      return;
+    }
+    if ((this.tool === 'ROAD' || this.tool === 'RAIL') && this.view === 'colony' && this.state.local && this.state.colony) {
       const pos = this.canvasPos(ev);
       this.roadDrag = true;
       this.roadPlacedCount = 0;
@@ -270,17 +429,43 @@ class App {
     this.panStart = pos;
     this.panLast = pos;
     this.panMoved = false;
+    this.panButton = 0;
   }
 
   private onMouseUp(ev: MouseEvent): void {
+    // Rechter Pan-Drag endet mit Maustaste 2 (kein click-Event, daher keinen
+    // suppressClick setzen, der sonst den nächsten linken Klick schlucken würde).
+    if (ev.button === 2) {
+      if (this.panButton === 2) {
+        this.panButton = null;
+        this.panStart = null;
+        this.panLast = null;
+        this.panMoved = false;
+      }
+      return;
+    }
     if (ev.button !== 0) return;
+    if (this.zoneDrag) {
+      this.zoneDrag = false;
+      this.lastZoneCell = null;
+      this.suppressClick = true;
+      if (this.zoneFail === 'level') this.colonyMsg = 'Zonen nur auf der Oberflächen-Ebene zeichnen (Mausrad = Ebene wechseln).';
+      else if (this.zonePaintedCount > 0) this.colonyMsg = `Zone(n) gesetzt/freigegeben: ${this.zonePaintedCount} Zelle(n) — Bebauung erfolgt automatisch nach Nachfrage.`;
+      this.zonePaintedCount = 0;
+      this.zoneFail = null;
+      this.refresh();
+      return;
+    }
     if (this.roadDrag) {
       this.roadDrag = false;
       this.lastRoadCell = null;
       this.suppressClick = true; // der folgende Click darf nichts bauen
-      if (this.roadFail === 'ore') this.colonyMsg = `Nicht genug Erz für weitere Straßen (${ROAD_COST_ORE} Erz/Zelle).`;
+      const perCell = this.tool === 'RAIL' ? RAIL_COST_ORE : ROAD_COST_ORE;
+      const what = this.tool === 'RAIL' ? 'Schienen' : 'Straße';
+      if (this.roadFail === 'ore') this.colonyMsg = `Nicht genug Erz für weitere ${this.tool === 'RAIL' ? 'Schienen' : 'Straßen'} (${perCell} Erz/Zelle).`;
+      else if (this.roadFail === 'bridge') this.colonyMsg = 'Brücke zu lang: maximal 2 Felder über Fluss/Schlucht — breitere Stellen sind nicht überquerbar.';
       else if (this.roadFail === 'level') this.colonyMsg = 'Straßen nur auf der Oberflächen-Ebene der Zelle bauen (Mausrad = Ebene wechseln).';
-      else if (this.roadPlacedCount > 0) this.colonyMsg = `Straße gebaut: ${this.roadPlacedCount} Zelle(n) für ${this.roadPlacedCount * ROAD_COST_ORE} Erz.`;
+      else if (this.roadPlacedCount > 0) this.colonyMsg = `${what} gebaut: ${this.roadPlacedCount} Zelle(n) für ${this.roadPlacedCount * perCell} Erz.`;
       this.roadPlacedCount = 0;
       this.roadFail = null;
       this.refresh();
@@ -290,21 +475,38 @@ class App {
     this.panStart = null;
     this.panLast = null;
     this.panMoved = false;
+    this.panButton = null;
   }
 
   private onKeyDown(ev: KeyboardEvent): void {
     const target = ev.target as HTMLElement | null;
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) return;
+    // R: Gebäude-Rotation (90° je Druck) für das aktive Bau-Werkzeug
+    if ((ev.key === 'r' || ev.key === 'R') && this.view === 'colony' && this.tool in BUILDING_DEFS) {
+      this.pendingRotation = rotateQuarterTurns(this.pendingRotation);
+      this.colonyMsg = `Bau-Rotation: ${this.pendingRotation * 90}° (R zum Weiterdrehen).`;
+      this.draw();
+      this.renderPanel();
+      return;
+    }
     // ESC: Auswahl abbrechen (Routen-Quelle, dann Platzier-Werkzeug zurücksetzen)
     if (ev.key === 'Escape') {
+      if (this.selectedBuildingId !== null || this.notificationsOpen || this.helpOpen || this.researchOpen) {
+        this.closeModal();
+        return;
+      }
+      if (this.managementOpen) {
+        this.closeManagement();
+        return;
+      }
       if (this.view === 'colony') {
         if (this.routeSourceId !== null) {
           this.routeSourceId = null;
           this.routeSourceCell = null;
           this.colonyMsg = 'Routen-Auswahl abgebrochen.';
-        } else if (this.tool !== 'POWER_PLANT') {
-          this.tool = 'POWER_PLANT';
-          this.colonyMsg = 'Platzier-Auswahl abgewählt (Kraftwerk).';
+        } else if (this.tool !== 'INFO') {
+          this.tool = 'INFO';
+          this.colonyMsg = 'Werkzeug abgewählt (Info).';
         } else {
           this.colonyMsg = 'Nichts abzuwählen.';
         }
@@ -317,7 +519,14 @@ class App {
       }
       return;
     }
-    // Pfeiltasten: Kamera über die Karte schwenken (Welt + Kolonie)
+    // Pfeiltasten: Karte schwenken — in der 3D-Systemansicht (feste Schrägansicht) ebenso wie in Welt/Kolonie.
+    if (this.view === 'system' && this.system3dVisible && this.system3d) {
+      if (this.system3d.panByKey(ev.key)) {
+        ev.preventDefault();
+        this.draw();
+        return;
+      }
+    }
     const pan = arrowPanDelta(ev.key, this.canvas.width, this.canvas.height);
     if (pan) {
       const cam = this.activeCamera();
@@ -343,8 +552,20 @@ class App {
     const { x, y } = this.canvasPos(ev);
     // Straßen-Drag: Linie zur aktuellen Zelle malen (kein Schwenk aktiv).
     if (this.roadDrag && this.view === 'colony') this.paintRoadTo(x, y);
+    if (this.zoneDrag && this.view === 'colony') this.paintZoneTo(x, y);
     // Drag-Schwenk: ab 4 px Bewegung als Pan werten (Click wird unterdrückt).
+    // Endet auch, wenn die gedrückte Maustaste nicht mehr gehalten wird (z. B.
+    // mouseup außerhalb des Canvas).
     const cam = this.activeCamera();
+    if (this.panStart && this.panLast && this.panButton !== null) {
+      const mask = this.panButton === 2 ? 2 : 1;
+      if ((ev.buttons & mask) === 0) {
+        this.panStart = null;
+        this.panLast = null;
+        this.panButton = null;
+        this.panMoved = false;
+      }
+    }
     if (cam && this.panStart && this.panLast) {
       const total = Math.hypot(x - this.panStart.x, y - this.panStart.y);
       if (total > 4) this.panMoved = true;
@@ -354,8 +575,10 @@ class App {
       }
     }
     if (this.view === 'system') {
-      this.hoverPlanetId = this.systemView.planetAt(x, y);
-      this.draw();
+      if (!this.system3dVisible) {
+        this.hoverPlanetId = this.systemView.planetAt(x, y);
+        this.draw();
+      }
     } else if (this.view === 'world' && this.world) {
       this.hoverTile = this.worldView.tileAt(x, y, this.world);
       this.draw();
@@ -371,14 +594,25 @@ class App {
     if (this.suppressClick) { this.suppressClick = false; return; } // war ein Pan-Drag
     const { x, y } = this.canvasPos(ev);
     if (this.view === 'system') {
+      if (this.system3dVisible) return; // Auswahl läuft über die 3D-Canvas (Raycast)
       const id = this.systemView.planetAt(x, y);
       if (id !== null) {
         this.selectedPlanetId = id;
         this.refresh();
       }
+    } else if (this.view === 'orbit') {
+    const hit = this.orbitHitboxes.find((h) => Math.hypot(h.x - x, h.y - y) <= 24);
+      this.selectedOrbitalId = hit ? hit.id : null;
+      this.refresh();
     } else if (this.view === 'world' && this.world) {
       const tile = this.worldView.tileAt(x, y, this.world);
       if (tile !== null) {
+        // Klick auf eine Kolonie (ihre Hauptstadt-/Standort-Kachel): zentrale Kolonieverwaltung öffnen.
+        const recIdx = this.state.colonies.findIndex((r) => r.tileIndex === tile);
+        if (recIdx >= 0) {
+          this.selectColony(recIdx);
+          return;
+        }
         this.selectedTile = tile;
         this.refresh();
       }
@@ -397,6 +631,17 @@ class App {
               removeRoad(this.state.colony, cell.x, cell.y);
               this.colonyMsg = `Straße an (${cell.x}, ${cell.y}) abgerissen.`;
             }
+          } else if (railAt(this.state.colony, cell.x, cell.y)) {
+            const tileR = this.state.local.tiles[cell.y * this.state.local.width + cell.x];
+            if (topLevelForTile(tileR) !== this.colonyView.getLevel()) {
+              this.colonyMsg = 'Schienen nur auf ihrer Oberflächen-Ebene abreißen (Mausrad).';
+            } else {
+              this.state.colony.rails = railList(this.state.colony).filter((r) => !(r.x === cell.x && r.y === cell.y));
+              this.colonyMsg = 'Schiene abgerissen.';
+            }
+          } else if (zoneAt(this.state.colony, cell.x, cell.y)) {
+            setZone(this.state.colony, this.state.local, cell.x, cell.y, null);
+            this.colonyMsg = 'Zone auf dieser Zelle freigegeben.';
           } else {
             this.colonyMsg = 'Kein Gebäude auf dieser Zelle.';
           }
@@ -452,6 +697,21 @@ class App {
         this.refresh();
         return;
       }
+      // Gebäude anklicken: Statusfenster öffnen (Info-Werkzeug oder
+      // Bau-Werkzeug auf bestehendem Gebäude — Platzieren wäre dort ohnehin
+      // blockiert). DEMOLISH/ROUTE/ROAD oben bzw. separat behandelt.
+      if (this.tool === 'INFO' || this.tool in BUILDING_DEFS) {
+        const clickedB = buildingAtCell(this.state.colony, cell.x, cell.y);
+        if (clickedB) {
+          this.openBuildingInfo(clickedB.id);
+          return;
+        }
+        if (this.tool === 'INFO') {
+          this.colonyMsg = 'Kein Gebäude auf dieser Zelle.';
+          this.refresh();
+          return;
+        }
+      }
       const btype = this.tool as BuildingType; // ROAD/DEMOLISH/ROUTE sind oben behandelt
       // Koloniezentrum: nur EINMAL pro Planet (alle Kolonien dieser Welt)
       if (btype === 'COLONY_CENTER' && planetHasColonyCenter(this.state.colonies)) {
@@ -461,7 +721,7 @@ class App {
       }
       {
         const def = BUILDING_DEFS[btype];
-        const cells = footprintCells(btype, cell.x, cell.y);
+        const cells = footprintCells(btype, cell.x, cell.y, this.pendingRotation);
         const bad = cells.find((c) => c.x < 0 || c.y < 0
           || c.x >= this.state.local!.width || c.y >= this.state.local!.height
           || topLevelForTile(this.state.local!.tiles[c.y * this.state.local!.width + c.x]) !== this.colonyView.getLevel());
@@ -475,9 +735,15 @@ class App {
           return;
         }
       }
-      const res = placeBuilding(this.state.colony, this.state.local, btype, cell.x, cell.y);
+      const res = placeBuilding(this.state.colony, this.state.local, btype, cell.x, cell.y, {
+        planetHasCapital: planetHasColonyCenter(this.state.colonies),
+        planetKind: this.currentPlanetKind(),
+        rotation: this.pendingRotation,
+      });
       this.colonyMsg = res.ok
-        ? `${BUILDING_DEFS[btype].labelDe} gebaut (${BUILDING_DEFS[btype].footprintW}×${BUILDING_DEFS[btype].footprintH}).`
+        ? (isUnderConstruction(res.building)
+          ? `${BUILDING_DEFS[btype].labelDe} im Bau (${res.building.constructionRemaining ?? 0} Tag(e) bis fertig — im Pause-Modus bleibt die Baustelle auf „Bodenplatten“ stehen).`
+          : `${BUILDING_DEFS[btype].labelDe} gebaut (${BUILDING_DEFS[btype].footprintW}×${BUILDING_DEFS[btype].footprintH}).`)
         : `Kann nicht bauen: ${this.placementErrorText(res.error)}`;
       this.refresh();
     }
@@ -491,8 +757,791 @@ class App {
       case 'INSUFFICIENT_ORE': return 'nicht genug Erz';
       case 'INSUFFICIENT_GOODS': return 'nicht genug Güter';
       case 'COLONY_CENTER_EXISTS': return 'Koloniezentrum existiert bereits (hier oder in einer anderen Kolonie dieses Planeten)';
+      case 'NEEDS_COLONY_CENTER': return 'Erst das Koloniezentrum bauen (erste Kolonie = Hauptstadt) — übrige Gebäude danach';
+      case 'NEEDS_OUTPOST': return 'Erst einen Außenposten bauen (weitere Kolonie des Planeten) — übrige Gebäude danach';
+      case 'OUTPOST_EXISTS': return 'Diese Kolonie hat schon ein Gründungsgebäude (Koloniezentrum/Außenposten)';
+      case 'WRONG_PLANET': return 'Dieses Nahrungsgebäude ist für diesen Planetentyp nicht verfügbar';
       default: return e;
     }
+  }
+
+  // ---------- Meldungen & Gebäude-Statusfenster ----------
+
+  private currentPlanetKind() {
+    const planet = this.state.system.planets[this.state.selectedPlanetId ?? 0];
+    return planet ? classifyPlanetKind(planet) : 'EARTH_LIKE' as const;
+  }
+
+  private activeFoundingRequired(): BuildingType | null {
+    const c = this.state.colony;
+    return c ? foundingRequiredFor(c, planetHasColonyCenter(this.state.colonies)) : null;
+  }
+
+  private notificationsNow() {
+    if (!this.state.colony || !this.state.local) return [];
+    const activeIdx = this.state.activeColonyIndex ?? 0;
+    return colonyNotifications(this.state.colony, this.state.local, {
+      foundingRequired: this.activeFoundingRequired(),
+      tradeFoodDelta: this.tradePreview(activeIdx, this.state.colony.tick + 1).food,
+    });
+  }
+
+  private openBuildingInfo(buildingId: number): void {
+    this.selectedBuildingId = buildingId;
+    this.notificationsOpen = false;
+    this.renderModal();
+  }
+
+  private closeModal(): void {
+    this.selectedBuildingId = null;
+    this.notificationsOpen = false;
+    this.helpOpen = false;
+    this.researchOpen = false;
+    this.renderModal();
+  }
+
+  private closeManagement(): void {
+    this.selectedBuildingId = null;
+    this.notificationsOpen = false;
+    this.helpOpen = false;
+    this.researchOpen = false;
+    this.managementOpen = false;
+    this.renderModal();
+  }
+
+  /** Bauauftrag aus der Kolonieverwaltung: freien Platz auf der lokalen Karte suchen und Bau starten (bestehende Baumechanik). */
+  private buildFromManagement(type: BuildingType): void {
+    const colony = this.state.colony;
+    const local = this.state.local;
+    if (!colony || !local) return;
+    const spot = findFreeBuildSpot(colony, local, type, 0);
+    if (!spot) {
+      this.colonyMsg = `Kein freier Bauplatz für ${BUILDING_DEFS[type].labelDe} (Fläche ${BUILDING_DEFS[type].footprintW}×${BUILDING_DEFS[type].footprintH} auf Land nötig${type === 'MINE' ? ', Anker-Erz ≥ 40' : ''}).`;
+      this.refresh();
+      return;
+    }
+    const res = placeBuilding(colony, local, type, spot.x, spot.y, {
+      planetHasCapital: planetHasColonyCenter(this.state.colonies),
+      planetKind: this.currentPlanetKind(),
+      rotation: 0,
+    });
+    this.colonyMsg = res.ok
+      ? `${BUILDING_DEFS[type].labelDe} im Bau (${res.building.constructionRemaining ?? 0} Tag(e) bis fertig).`
+      : `Bau nicht möglich: ${this.placementErrorText(res.error)}`;
+    this.refresh();
+  }
+
+  /** Zone um das Gründungsgebäude ausweisen (6×6 ab Anker) — Ersatz fürs Zeichnen in der Verwaltung. */
+  private designateZoneAroundCenter(zoneType: ZoneType): void {
+    const colony = this.state.colony;
+    const local = this.state.local;
+    if (!colony || !local) return;
+    const anchorB = colony.buildings.find((b) => b.type === 'COLONY_CENTER' || b.type === 'OUTPOST') ?? colony.buildings[0];
+    if (!anchorB) {
+      this.colonyMsg = 'Erst ein Gründungsgebäude bauen, dann Zonen ausweisen.';
+      this.refresh();
+      return;
+    }
+    let count = 0;
+    for (let y = anchorB.y - 2; y <= anchorB.y + 3; y++) {
+      for (let x = anchorB.x - 2; x <= anchorB.x + 3; x++) {
+        if (setZone(colony, local, x, y, zoneType).ok) count++;
+      }
+    }
+    this.colonyMsg = `${ZONE_LABELS_DE[zoneType]} um das Zentrum ausgewiesen (${count} Kacheln, Bebauung automatisch).`;
+    this.refresh();
+  }
+
+  /** Tagesbilanz-Diagramm (divergierende Balken um 0) für die Kolonieverwaltung. */
+  private drawBalanceChart(cv: HTMLCanvasElement, bal: { ore: number; goods: number; food: number; energy: number }): void {
+    const ctx = cv.getContext('2d');
+    if (!ctx) return;
+    const W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+    const rows: Array<[string, number, string]> = [
+      ['Erz ⬡', bal.ore, '#f59e0b'],
+      ['Güter ⚙', bal.goods, '#38bdf8'],
+      ['Nahrung 🌿', bal.food, '#4ade80'],
+      ['Energie ⚡', bal.energy, '#ffb454'],
+    ];
+    const maxAbs = Math.max(1, ...rows.map((r) => Math.abs(r[1])));
+    const labelW = 92, valW = 70;
+    const chartX = labelW + 6, chartW = W - labelW - valW - 12;
+    const midX = chartX + chartW / 2;
+    ctx.strokeStyle = 'rgba(215,225,242,0.35)';
+    ctx.beginPath(); ctx.moveTo(midX, 4); ctx.lineTo(midX, H - 4); ctx.stroke();
+    ctx.font = '12px sans-serif';
+    rows.forEach(([label, v, color], i) => {
+      const y = 8 + i * 27;
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#8fa3c4';
+      ctx.fillText(label, 4, y + 13);
+      const wdt = Math.min(chartW / 2, (Math.abs(v) / maxAbs) * (chartW / 2));
+      ctx.fillStyle = v >= 0 ? color : '#ff7a7a';
+      ctx.fillRect(v >= 0 ? midX : midX - wdt, y, Math.max(1, wdt), 14);
+      ctx.fillStyle = '#d7e1f2';
+      ctx.textAlign = 'right';
+      ctx.fillText(`${v > 0 ? '+' : ''}${Math.round(v * 10) / 10}`, W - 6, y + 13);
+    });
+    ctx.textAlign = 'left';
+  }
+
+  // ---------- Bauleiste der Bauplatzansicht (GUI-Vorlage: Kategorien 1–9) ----------
+
+  private buildCategories(): Array<{ n: number; icon: string; label: string; title: string }> {
+    return [
+      { n: 1, icon: '🔍', label: 'Suche', title: 'Alle Gebäude suchen & bauen' },
+      { n: 2, icon: '🌿', label: 'Nahrung', title: 'Nahrungsgebäude & Gründung' },
+      { n: 3, icon: '⛏️', label: 'Abbau', title: 'Abbau & Verarbeitung' },
+      { n: 4, icon: '📦', label: 'Logistik', title: 'Logistik, Lager & Handel' },
+      { n: 5, icon: '⚡', label: 'Energie', title: 'Energieerzeugung' },
+      { n: 6, icon: '🏠', label: 'Zonen', title: 'Zonen ausweisen' },
+      { n: 7, icon: '🛣️', label: 'Transport', title: 'Straßen & Transportwege' },
+      { n: 8, icon: '⚙️', label: 'Mehr', title: 'Platzhalter' },
+      { n: 9, icon: '🚫', label: '—', title: 'Platzhalter' },
+    ];
+  }
+
+  private syncBuildBar(): void {
+    const bar = document.getElementById('build-bar');
+    if (!bar) return;
+    const inColony = this.view === 'colony';
+    document.getElementById('build-dock')?.classList.toggle('hidden', !inColony);
+    const pop = document.getElementById('build-popup');
+    if (!inColony) {
+      pop?.classList.add('hidden');
+      if (pop) pop.innerHTML = '';
+      return;
+    }
+    bar.innerHTML = this.buildCategories().map((c) =>
+      `<button data-buildcat="${c.n}" class="${this.buildPopupCategory === c.n ? 'active' : ''}" ${c.n >= 8 ? 'disabled' : ''} title="${c.title}">${c.icon}</button>`).join('');
+    bar.querySelectorAll<HTMLButtonElement>('[data-buildcat]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const n = Number(btn.dataset.buildcat);
+        this.buildPopupCategory = this.buildPopupCategory === n ? null : n;
+        this.buildSearch = '';
+        this.syncBuildBar();
+      }));
+    if (pop) {
+      if (this.buildPopupCategory === null) {
+        pop.classList.add('hidden');
+        pop.innerHTML = '';
+      } else {
+        this.renderBuildPopup(pop);
+      }
+    }
+  }
+
+  private renderBuildPopup(pop: HTMLElement): void {
+    const cat = this.buildPopupCategory;
+    if (cat === null) return;
+    const titles: Record<number, string> = {
+      1: '🔍 Alle Gebäude — suchen & bauen',
+      2: '🌿 Nahrung & Gründung',
+      3: '⛏️ Abbau & Verarbeitung',
+      4: '📦 Logistik, Lager & Handel',
+      5: '⚡ Energieerzeugung',
+      6: '🏠 Zonen ausweisen',
+      7: '🛣️ Straßen & Transportwege',
+    };
+    pop.innerHTML = `
+      <div class="build-popup-head">
+        <h3>${titles[cat] ?? ''}</h3>
+        <input id="build-search" class="build-search" type="text" placeholder="Gebäude suchen…" value="${this.buildSearch.replace(/"/g, '&quot;')}">
+        <button data-build-popup-close>✕</button>
+      </div>
+      <div id="build-tiles" class="build-grid"></div>
+      <p><small>${cat === 6 ? 'Ziehen auf der Karte weist die Zone aus — Bebauung erfolgt automatisch.' : 'Gebäude wählen, dann auf die Karte klicken (R = rotieren). Wohnhäuser/Fabriken entstehen über Zonen.'}</small></p>`;
+    pop.classList.remove('hidden');
+    pop.querySelector<HTMLButtonElement>('[data-build-popup-close]')?.addEventListener('click', () => {
+      this.buildPopupCategory = null;
+      this.syncBuildBar();
+    });
+    const search = document.getElementById('build-search') as HTMLInputElement | null;
+    search?.addEventListener('input', () => {
+      this.buildSearch = search.value;
+      this.renderBuildTiles();
+    });
+    this.renderBuildTiles();
+  }
+
+  private renderBuildTiles(): void {
+    const host = document.getElementById('build-tiles');
+    const colony = this.state.colony;
+    if (!host || !colony || this.buildPopupCategory === null) return;
+    const cat = this.buildPopupCategory;
+    const foundingReq = this.activeFoundingRequired();
+    const planetFood = PLANET_FOOD_BUILDING[this.currentPlanetKind()];
+    const statsOf = (def: (typeof BUILDING_DEFS)[BuildingType]): string[] => {
+      const stats: string[] = [
+        `⬡ ${def.costOre} · ⚙ ${def.costGoods}`,
+        def.energyProduce ? `⚡ +${def.energyProduce}/Tag` : def.energyUse ? `⚡ −${def.energyUse}/Tag` : '⚡ 0',
+        def.populationUse ? `👥 ${def.populationUse} Arbeiter` : '👥 passiv',
+      ];
+      if (def.foodProduce) stats.push(`🌿 +${def.foodProduce}/Tag`);
+      if (def.goodsProduce) stats.push(`⚙ +${def.goodsProduce}/Tag (−${def.oreInput ?? 3} ⬡)`);
+      if (def.goodsInput) stats.push(`⚙ −${def.goodsInput}/Tag Versorgung`);
+      if (def.housing) stats.push(`🏠 +${def.housing} Wohnraum`);
+      if (def.storageBonus) stats.push(`📦 +${def.storageBonus} Lager`);
+      if (def.type === 'MINE') stats.push('⬡ 3–5/Tag nach Reichtum');
+      stats.push(`⏱ ${def.buildDays} Tage · ${def.footprintW}×${def.footprintH}`);
+      return stats;
+    };
+    const manualTile = (type: BuildingType): string => {
+      const def = BUILDING_DEFS[type];
+      const reasons: string[] = [];
+      if (foundingReq && type !== foundingReq) reasons.push(`erst ${BUILDING_DEFS[foundingReq].labelDe}`);
+      if (type === 'COLONY_CENTER' && planetHasColonyCenter(this.state.colonies)) reasons.push('Hauptstadt existiert bereits');
+      if (type === 'OUTPOST' && !planetHasColonyCenter(this.state.colonies)) reasons.push('braucht Hauptstadt');
+      const dims = footprintDimsFor(type, 0);
+      const cellPx = Math.max(8, Math.min(20, Math.floor(72 / Math.max(dims.w, dims.h))));
+      return `<div class="build-tile ${reasons.length ? 'disabled' : ''}" data-build-tile="${type}" title="${def.description}">
+        <canvas class="build-thumb" data-thumb="${type}" width="${dims.w * cellPx + 8}" height="${dims.h * cellPx + 8}"></canvas>
+        <div class="bt-name">${def.labelDe}</div>
+        <div class="bt-stats">${statsOf(def).join('<br>')}</div>
+        <button data-select-tool="${type}" ${reasons.length ? 'disabled' : ''}>Bauen</button>
+        ${reasons.length ? `<div class="bt-reason">${reasons.join(', ')}</div>` : ''}
+      </div>`;
+    };
+    const zoneInfoTile = (type: BuildingType): string => {
+      const def = BUILDING_DEFS[type];
+      const zoneTool: Tool = type.startsWith('RES') || type === 'HABITAT' ? 'ZONE_RESIDENTIAL'
+        : type.startsWith('COM') ? 'ZONE_COMMERCIAL' : 'ZONE_INDUSTRIAL';
+      const dims = footprintDimsFor(type, 0);
+      const cellPx = Math.max(8, Math.min(20, Math.floor(72 / Math.max(dims.w, dims.h))));
+      return `<div class="build-tile" data-build-tile="${type}" title="${def.description}">
+        <canvas class="build-thumb" data-thumb="${type}" width="${dims.w * cellPx + 8}" height="${dims.h * cellPx + 8}"></canvas>
+        <div class="bt-name">${def.labelDe}</div>
+        <div class="bt-stats">${statsOf(def).join('<br>')}</div>
+        <button data-select-tool="${zoneTool}">Über Zone bauen</button>
+        <div class="bt-reason" style="color:var(--muted)">entsteht automatisch in der Zone</div>
+      </div>`;
+    };
+    const manualAll: BuildingType[] = ['COLONY_CENTER', 'OUTPOST', 'MINE', 'POWER_PLANT', 'STORAGE', 'HYDROPONICS', ...(planetFood ? [planetFood] : []), 'LOGISTICS_HUB'];
+    const zoneInfoAll: BuildingType[] = ['HABITAT', 'RES_HOUSE', 'RES_APARTMENT', 'RES_TOWER', 'COM_KIOSK', 'COM_STORE', 'COM_MARKET', 'COM_MALL', 'FACTORY', 'IND_WORKSHOP', 'IND_COMPLEX', 'IND_HUB'];
+    const matches = (t: BuildingType): boolean =>
+      this.buildSearch.trim() === '' || BUILDING_DEFS[t].labelDe.toLowerCase().includes(this.buildSearch.trim().toLowerCase());
+    let html = '';
+    if (cat === 1) {
+      html = [...manualAll.filter(matches).map(manualTile), ...zoneInfoAll.filter(matches).map(zoneInfoTile)].join('');
+    } else if (cat === 2) {
+      html = (['HYDROPONICS', ...(planetFood ? [planetFood] : []), 'COLONY_CENTER', 'OUTPOST'] as BuildingType[]).map(manualTile).join('');
+    } else if (cat === 3) {
+      html = [manualTile('MINE'), ...(['FACTORY', 'IND_WORKSHOP', 'IND_COMPLEX', 'IND_HUB'] as BuildingType[]).map(zoneInfoTile)].join('');
+    } else if (cat === 4) {
+      html = (['STORAGE', 'LOGISTICS_HUB'] as BuildingType[]).map(manualTile).join('');
+    } else if (cat === 5) {
+      html = manualTile('POWER_PLANT');
+    } else if (cat === 6) {
+      const zoneTile = (label: string, tool: Tool, thumb: BuildingType, note: string): string => {
+        const dims = footprintDimsFor(thumb, 0);
+        const cellPx = Math.max(8, Math.min(20, Math.floor(72 / Math.max(dims.w, dims.h))));
+        return `<div class="build-tile" data-build-tile="${thumb}">
+          <canvas class="build-thumb" data-thumb="${thumb}" width="${dims.w * cellPx + 8}" height="${dims.h * cellPx + 8}"></canvas>
+          <div class="bt-name">${label}</div>
+          <div class="bt-stats">${note}</div>
+          <button data-select-tool="${tool}">Zone zeichnen</button>
+        </div>`;
+      };
+      html = [
+        zoneTile('🏠 Wohngebiet', 'ZONE_RESIDENTIAL', 'HABITAT', 'Wohnhäuser automatisch (Stufen 1–4)'),
+        zoneTile('🏪 Gewerbegebiet', 'ZONE_COMMERCIAL', 'COM_KIOSK', 'Läden & Märkte automatisch'),
+        zoneTile('🏭 Industriegebiet', 'ZONE_INDUSTRIAL', 'IND_WORKSHOP', 'Werkstätten & Fabriken automatisch'),
+        `<div class="build-tile" data-build-tile="ZONE_CLEAR"><div style="font-size:30px;padding:10px 0">🧹</div><div class="bt-name">Zone aufheben</div><div class="bt-stats">Ziehen entfernt die Ausweisung</div><button data-select-tool="ZONE_CLEAR">Freigeben</button></div>`,
+      ].join('');
+    } else if (cat === 7) {
+      html = `
+        <div class="build-tile" data-build-tile="ROAD"><canvas class="build-thumb" data-thumb="ROAD" width="72" height="40"></canvas><div class="bt-name">Straße</div><div class="bt-stats">⬡ ${ROAD_COST_ORE}/Zelle<br>Ziehen malt Straßen</div><button data-select-tool="ROAD">Bauen</button></div>
+        <div class="build-tile" data-build-tile="LOGISTICS_HUB"><canvas class="build-thumb" data-thumb="LOGISTICS_HUB" width="72" height="56"></canvas><div class="bt-name">Logistikroute</div><div class="bt-stats">Quelle → Ziel<br>nur über Straßen</div><button data-select-tool="ROUTE">Route legen</button></div>
+        <div class="build-tile" data-build-tile="RAIL"><canvas class="build-thumb" data-thumb="RAIL" width="72" height="40"></canvas><div class="bt-name">Schienen</div><div class="bt-stats">⬡ ${2}/Zelle<br>Brücken bis 2 Felder</div><button data-select-tool="RAIL">Bauen</button></div>`;
+    }
+    host.innerHTML = html || '<p>Keine Treffer.</p>';
+    // Vorschau-Grafiken zeichnen (Gebäude-Art bzw. Straßen-Glyphe).
+    host.querySelectorAll<HTMLCanvasElement>('canvas[data-thumb]').forEach((cv) => {
+      const key = cv.dataset.thumb ?? '';
+      const g = cv.getContext('2d');
+      if (!g) return;
+      if (key === 'RAIL') {
+        g.fillStyle = '#3a3f47'; g.fillRect(0, cv.height * 0.3, cv.width, cv.height * 0.4);
+        g.fillStyle = '#57534a';
+        for (let x = 4; x < cv.width; x += 10) g.fillRect(x, cv.height * 0.32, 3, cv.height * 0.36);
+        g.fillStyle = '#cfd6df';
+        g.fillRect(0, cv.height * 0.4, cv.width, 2);
+        g.fillRect(0, cv.height * 0.58, cv.width, 2);
+        return;
+      }
+      if (key === 'ROAD') {
+        g.fillStyle = '#2b3138'; g.fillRect(0, 0, cv.width, cv.height);
+        g.fillStyle = '#d7e1f2';
+        for (let x = 4; x < cv.width; x += 14) g.fillRect(x, cv.height / 2 - 1, 8, 2);
+        return;
+      }
+      const type = key as BuildingType;
+      const dims = footprintDimsFor(type, 0);
+      const cellPx = Math.max(8, Math.min(20, Math.floor(72 / Math.max(dims.w, dims.h))));
+      drawBuildingArt(g, { id: 42, type, x: 1, y: 1 }, 4, 4, cellPx);
+    });
+    if (this.buildSearch.trim() !== '') {
+      const q = this.buildSearch.trim().toLowerCase();
+      host.querySelectorAll<HTMLElement>('.build-tile').forEach((tile) => {
+        const label = tile.querySelector('.bt-name')?.textContent ?? tile.dataset.buildTile ?? '';
+        tile.style.display = label.toLowerCase().includes(q) ? '' : 'none';
+      });
+    }
+    host.querySelectorAll<HTMLButtonElement>('[data-select-tool]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        this.tool = btn.dataset.selectTool as Tool;
+        this.pendingRotation = 0;
+        this.buildPopupCategory = null;
+        const lbl = BUILDING_DEFS[btn.dataset.selectTool as BuildingType]?.labelDe ?? btn.dataset.selectTool;
+        this.colonyMsg = (btn.dataset.selectTool ?? '').startsWith('ZONE_')
+          ? 'Zone zeichnen: Ziehen auf der Karte (Bebauung erfolgt automatisch).'
+          : `${lbl} gewählt — Klick auf die Karte zum Bauen (R = rotieren).`;
+        this.refresh();
+      }));
+  }
+
+  /** Extras-Fenster: entweder Meldungen der Kolonie oder ein einzelnes Gebäude im Detail. */
+  private renderModal(): void {
+    const root = document.getElementById('modal-root');
+    if (!root) return;
+    document.getElementById('hover-tip')?.classList.add('hidden');
+    const colony = this.state.colony;
+    const local = this.state.local;
+    const bindClose = () => {
+      root.querySelectorAll<HTMLButtonElement>('[data-close-modal]').forEach((btn) =>
+        btn.addEventListener('click', () => this.closeModal()));
+    };
+    if (colony && local && this.selectedBuildingId !== null) {
+      const b = colony.buildings.find((x) => x.id === this.selectedBuildingId);
+      if (b) {
+        const st = buildingStatus(colony, local, b);
+        const kindLabel: Record<string, string> = { ore: 'Erz', goods: 'Güter', food: 'Nahrung', energy: 'Energie' };
+        const route = routingOf(colony);
+        const rows: Array<[string, string]> = [
+          ...(b.rotation ? [['Rotation', `${b.rotation * 90}°`] as [string, string]] : []),
+          ['Baustatus', st.underConstruction
+            ? `Im Bau — ${st.constructionStageLabel} (noch ${st.buildDaysRemaining} von ${st.buildDaysTotal} Tag(en), arbeitet erst nach Fertigstellung)`
+            : 'Fertig ✓'],
+          ['Produktion', st.producedKind
+            ? `${st.productionPerDay} ${kindLabel[st.producedKind]}/Tag${st.productionPerDay !== st.nominalPerDay ? ` (Soll ${st.nominalPerDay}/Tag)` : ''}`
+            : '— (passiv)'],
+        ];
+        if (b.type === 'FACTORY') rows.push(['Eingang', '3 Erz/Tag bei laufender Produktion']);
+        if (st.oreRichness !== undefined) rows.push(['Erzreichtum (Anker)', String(st.oreRichness)]);
+        rows.push(
+          ['Personal', st.workersRequired === 0 ? '— (passiv, ohne Personal)' : `${st.workersAssigned}/${st.workersRequired} Kolonisten`],
+          ['Straße', st.needsRoad ? (st.connected ? 'verbunden ✓' : 'keine Verbindung ⚠') : 'nicht nötig'],
+          ['Energie', `${st.energyProduceEffective} erzeugt · ${st.energyUseEffective} verbraucht`],
+        );
+        if (st.special) rows.push(['Besonderheit', st.special]);
+        if (b.type === 'LOGISTICS_HUB') {
+          rows.push(['Routing', `Erz ${route.exportOre ? 'Export' : 'kein Export'}/${route.importOre ? 'Import' : 'kein Import'} · Güter ${route.exportGoods ? 'Export' : 'kein Export'}/${route.importGoods ? 'Import' : 'kein Import'}`]);
+        }
+        const reasonsHtml = st.reasons.length
+          ? `<ul class="modal-reasons error">${st.reasons.map((r) => `<li>⚠ ${r}</li>`).join('')}</ul>`
+          : '<p class="modal-ok">✓ Keine Blockaden — läuft bzw. passiv ohne Bedarf.</p>';
+        const routingHtml = b.type === 'LOGISTICS_HUB' ? (() => {
+          const r = routingOf(colony);
+          const chk = (id: 'exportOre' | 'exportGoods' | 'exportFood' | 'importOre' | 'importGoods' | 'importFood', label: string) =>
+            `<label><input type="checkbox" data-routing="${id}" ${r[id] ? 'checked' : ''} /> ${label}</label>`;
+          return `<h3>Routing (Handel Richtungen)</h3><div class="kv"><span class="k">Export</span><span class="v">${chk('exportOre', 'Erz')} ${chk('exportGoods', 'Güter')} ${chk('exportFood', 'Nahrung')}</span><span class="k">Import</span><span class="v">${chk('importOre', 'Erz')} ${chk('importGoods', 'Güter')} ${chk('importFood', 'Nahrung')}</span></div>`;
+        })() : '';
+        const zoneHints = b.zone
+          ? zoneDevelopmentHint(colony, local, b, { planetKind: this.currentPlanetKind() })
+          : [];
+        const zoneHtml = zoneHints.length
+          ? `<h3>Zonenentwicklung</h3><ul class="modal-reasons">${zoneHints.map((h) => `<li>${h}</li>`).join('')}</ul>`
+          : '';
+        root.innerHTML = `
+          <div class="modal-overlay">
+            <div class="modal-box" role="dialog" aria-modal="true" aria-label="Gebäude-Status">
+              <div class="row modal-head">
+                <h2>${st.def.labelDe} <span class="modal-sub">(${b.x}, ${b.y}) · ${st.def.footprintW}×${st.def.footprintH}</span></h2>
+                <button data-close-modal>✕ Schließen</button>
+              </div>
+              <p class="modal-desc">${st.def.description}</p>
+              <div class="kv">${rows.map(([k, v]) => `<span class="k">${k}</span><span class="v">${v}</span>`).join('')}</div>
+              ${reasonsHtml}
+              ${routingHtml}
+              ${zoneHtml}
+            </div>
+          </div>`;
+        root.querySelectorAll<HTMLInputElement>('[data-routing]').forEach((box) =>
+          box.addEventListener('change', () => {
+            routingOf(colony)[box.dataset.routing as 'exportOre'] = box.checked;
+          }));
+        // Klick auf die Abdunklung (nicht auf die Box) schließt ebenfalls.
+        root.querySelector<HTMLDivElement>('.modal-overlay')?.addEventListener('click', (ev) => {
+          if (ev.target === ev.currentTarget) this.closeModal();
+        });
+        bindClose();
+        return;
+      }
+      this.selectedBuildingId = null;
+    }
+    if (colony && local && this.notificationsOpen) {
+      const notifs = this.notificationsNow();
+      const icon: Record<string, string> = { error: '🔴', warning: '⚠️', info: '🔵' };
+      const items = notifs.length
+        ? notifs.map((n) => {
+            const unread = !this.readNotificationIds.has(n.id);
+            return `
+            <div class="notif-item sev-${n.severity} ${unread ? 'unread' : ''}" data-notif-jump="${n.buildingId ?? 'colony'}" data-notif-id="${n.id}" title="Klicken: zur betroffenen Stelle springen">
+              <div><b>${icon[n.severity]} ${unread ? '● ' : ''}${n.title}</b><div class="modal-desc">${n.message}</div></div>
+              ${n.buildingId !== undefined ? `<button data-notif-building="${n.buildingId}">Details</button>` : ''}
+            </div>`;
+          }).join('')
+        : '<p class="modal-ok">✓ Keine Meldungen — alles läuft.</p>';
+      root.innerHTML = `
+        <div class="modal-overlay">
+          <div class="modal-box" role="dialog" aria-modal="true" aria-label="Kolonie-Meldungen">
+            <div class="row modal-head">
+              <h2>Meldungen der Kolonie <span class="modal-sub">(${notifs.length}, ${notifs.filter((n) => !this.readNotificationIds.has(n.id)).length} ungelesen)</span></h2>
+              <span class="row">
+                <button data-notif-readall>Alle als gelesen markieren</button>
+                <button data-close-modal>✕ Schließen</button>
+              </span>
+            </div>
+            ${items}
+          </div>
+        </div>`;
+      root.querySelector<HTMLDivElement>('.modal-overlay')?.addEventListener('click', (ev) => {
+        if (ev.target === ev.currentTarget) this.closeModal();
+      });
+      root.querySelectorAll<HTMLButtonElement>('[data-notif-building]').forEach((btn) =>
+        btn.addEventListener('click', () => this.openBuildingInfo(Number(btn.dataset.notifBuilding))));
+      root.querySelectorAll<HTMLElement>('[data-notif-jump]').forEach((item) =>
+        item.addEventListener('click', (ev) => {
+          if ((ev.target as HTMLElement).closest('button')) return;
+          const nid = item.dataset.notifId;
+          if (nid) this.readNotificationIds.add(nid);
+          const jump = item.dataset.notifJump;
+          if (jump && jump !== 'colony') {
+            this.openBuildingInfo(Number(jump));
+          } else {
+            this.notificationsOpen = false;
+            this.managementOpen = true;
+            this.selectedBuildingId = null;
+            this.renderModal();
+          }
+          this.updateResourceBar();
+        }));
+      root.querySelector<HTMLButtonElement>('[data-notif-readall]')?.addEventListener('click', () => {
+        for (const n of this.notificationsNow()) this.readNotificationIds.add(n.id);
+        this.renderModal();
+        this.updateResourceBar();
+      });
+      bindClose();
+      return;
+    }
+    if (this.helpOpen) {
+      const defs = Object.values(BUILDING_DEFS);
+      const labelsOf = (pred: (d: (typeof BUILDING_DEFS)[BuildingType]) => boolean): string =>
+        defs.filter(pred).map((d) => d.labelDe).join(' · ') || '—';
+      const chain = (title: string, steps: string[]): string =>
+        `<div class="chain-row"><b>${title}</b><div class="chain">${steps.map((s) => `<span class="chain-step">${s}</span>`).join('<span class="chain-arrow">→</span>')}</div></div>`;
+      const chainsHtml = [
+        chain('⬡ Erz → Güter (Industriekette)', [
+          `Mine (3–5 Erz/Tag nach Reichtum, 1 Arbeiter, 2 Energie)`,
+          'Erz',
+          `${labelsOf((d) => !!d.goodsProduce)} (${defs.filter((d) => d.goodsProduce).map((d) => `${d.labelDe}: ${d.oreInput ?? 3} Erz → ${d.goodsProduce} Güter`).join(' · ')})`,
+          'Güter',
+          'Lager → Logistikzentrum → Handel / Gewerbe',
+        ]),
+        chain('🌿 Nahrung', [
+          'Einführungsration / Koloniezentrum (+2) / Außenposten (+1)',
+          `${labelsOf((d) => !!d.foodProduce)} (${defs.filter((d) => d.foodProduce).map((d) => `${d.labelDe}: +${d.foodProduce}/Tag`).join(', ')})`,
+          'Bevölkerung (1 Nahrung/Kolonist/Tag)',
+          'Wachstum nur bei positiver Bilanz · sonst Notrationierung (50 %)',
+        ]),
+        chain('⚡ Energie', [
+          `Kraftwerk (+${BUILDING_DEFS.POWER_PLANT.energyProduce}/Tag) · Orbitalsolarpark (+${SOLAR_ENERGY_BONUS}/Tag)`,
+          'Energienetz der Kolonie',
+          `Verbraucher: ${defs.filter((d) => d.energyUse > 0).map((d) => `${d.labelDe} −${d.energyUse}`).join(' · ')}`,
+        ]),
+        chain('🏠 Wohnen & Arbeit', [
+          'Wohnhaus / Wohnzonen (Wohnraum)',
+          'Bevölkerung wächst nur mit Nahrung + Gut + Wohnraum',
+          'Freie Kolonisten → Personal der Gebäude (Priorität: Kraftwerk → Nahrung → Mine → Industrie → Logistik)',
+        ]),
+        chain('📦 Handel (Tor-Routen)', [
+          'Lager (Freigabe)',
+          'Logistikzentrum (Kapazität je Route: Basis 4 Erz/3 Güter/4 Nahrung, besetzt ×2)',
+          'Andere Kolonie (Import) / Überschuss-Export nur oberhalb Puffer',
+        ]),
+      ].join('');
+      root.innerHTML = `
+        <div class="modal-overlay">
+          <div class="modal-box" style="width:min(680px,94vw)" role="dialog" aria-modal="true" aria-label="Hilfe und Produktionsketten">
+            <div class="row modal-head"><h2>❓ Produktionsketten &amp; Spielanleitung</h2><button data-close-modal>✕ Schließen</button></div>
+            <p style="color:var(--muted)">Die Ketten werden live aus den Gebäudedaten gelesen — sie ändern sich mit, wenn Produktionswerte angepasst werden.</p>
+            ${chainsHtml}
+            <h3 style="margin-top:14px">🔬 Technologien (Vorschau)</h3>
+            ${RESEARCH_DEFS.map((r) => `<div class="legend" style="grid-template-columns:1fr auto"><span><b>${r.labelDe}</b><br><small style="color:var(--muted)">${r.description}</small></span><span class="n">${r.costOre} Erz · ${r.costGoods} Güter</span></div>`).join('')}
+            <h3 style="margin-top:14px">Spielmechaniken</h3>
+            <div class="kv" style="grid-template-columns:auto 1fr">
+              <span class="k">Gründung</span><span class="v">Erste Kolonie: Koloniezentrum (Hauptstadt, 1×/Planet), jede weitere: Außenposten — jeweils als erstes Gebäude. Einflussgebiet 3×3 gelb auf der Karte.</span>
+              <span class="k">Bauen</span><span class="v">Bauleiste unten (Kategorien 1–7) → Gebäude wählen → auf der Karte platzieren (grün = gültig, rot = ungültig mit Grund in der Meldungszeile). R dreht um 90°. Bauen erst nach Fertigstellung (Bodenplatten → Grundgerüst → Rohbau), Kosten werden beim Platzieren abgezogen.</span>
+              <span class="k">Zonen</span><span class="v">🏠/🏪/🏭-Zonen zeichnen — Gebäude entstehen automatisch nach Nachfrage &amp; Versorgung, steigen bis Stufe 4 auf oder werden zurückgestuft.</span>
+              <span class="k">Bevölkerung</span><span class="v">Wächst max. +1/Tag bei freiem Wohnraum, ≥1 Gut und <b>positiver</b> Nahrungsbilanz — auch ein voller Speicher ersetzt die positive Bilanz nicht.</span>
+              <span class="k">Nahrung</span><span class="v">1/Kolonist/Tag. Bei Vorrat &lt; Tagesverbrauch: Notrationierung (50 %, Zufriedenheit sinkt, kein sofortiger Verlust); endet ab 2 Tagesverbräuchen.</span>
+              <span class="k">Energie</span><span class="v">Kraftwerk (+12) &amp; Orbitalsolarpark (+6) gegen Verbraucher der besetzten Gebäude. Fabriken stehen bei negativer Bilanz still.</span>
+              <span class="k">Forschung</span><span class="v">Links „Forschung“ oder in der Kolonieverwaltung — Effekte gelten sofort für diese Kolonie.</span>
+            </div>
+          </div>
+        </div>`;
+      bindClose();
+      return;
+    }
+    if (colony && local && this.researchOpen) {
+      const rows = RESEARCH_DEFS.map((r) => {
+        const done = hasResearch(colony, r.id);
+        const afford = colony.ore >= r.costOre && colony.goods >= r.costGoods;
+        return `<div class="legend" style="grid-template-columns:1fr auto"><span><b>${r.labelDe}</b><br><small style="color:var(--muted)">${r.description}</small></span><span class="n">${done ? '✓ erforscht' : `<button data-research="${r.id}" ${afford ? '' : 'disabled'}>Erforschen · ${r.costOre} Erz/${r.costGoods} Güter</button>`}</span></div>`;
+      }).join('');
+      root.innerHTML = `
+        <div class="modal-overlay">
+          <div class="modal-box" role="dialog" aria-modal="true" aria-label="Forschung">
+            <div class="row modal-head"><h2>🔬 Forschung</h2><button data-close-modal>✕ Schließen</button></div>
+            <p style="color:var(--muted)">Technologien gelten für diese Kolonie und werden aus Erz/Gütern bezahlt.</p>
+            ${rows}
+          </div>
+        </div>`;
+      root.querySelectorAll<HTMLButtonElement>('[data-research]').forEach((btn) =>
+        btn.addEventListener('click', () => {
+          const def = RESEARCH_DEFS.find((r) => r.id === btn.dataset.research);
+          if (!def || hasResearch(colony, def.id) || colony.ore < def.costOre || colony.goods < def.costGoods) return;
+          colony.ore -= def.costOre;
+          colony.goods -= def.costGoods;
+          (colony.research ??= []).push(def.id);
+          this.colonyMsg = `Technologie erforscht: ${def.labelDe}.`;
+          this.refresh();
+        }));
+      bindClose();
+      return;
+    }
+    if (colony && local && this.managementOpen) {
+      const c = colony;
+      const activeIdx = this.state.activeColonyIndex ?? 0;
+      const tradeNow = this.tradePreview(activeIdx, c.tick + 1);
+      const fs = foodSupplyInfo(c, local, tradeNow.food);
+      const bal = dailyBalance(c, local, tradeNow.ore, tradeNow.goods, tradeNow.food);
+      const e = energyBalance(c);
+      const staff = staffingSummary(c);
+      const foundingReq = this.activeFoundingRequired();
+      const planetFood = PLANET_FOOD_BUILDING[this.currentPlanetKind()];
+      const manualTypes: BuildingType[] = [
+        'COLONY_CENTER', 'OUTPOST', 'MINE', 'POWER_PLANT', 'STORAGE', 'HYDROPONICS',
+        ...(planetFood ? [planetFood] : []), 'LOGISTICS_HUB',
+      ];
+      const buildTile = (type: BuildingType): string => {
+        const def = BUILDING_DEFS[type];
+        const reasons: string[] = [];
+        if (foundingReq && type !== foundingReq) reasons.push(`erst ${BUILDING_DEFS[foundingReq].labelDe}`);
+        if (type === 'COLONY_CENTER' && planetHasColonyCenter(this.state.colonies)) reasons.push('Hauptstadt existiert bereits');
+        if (type === 'OUTPOST' && !planetHasColonyCenter(this.state.colonies)) reasons.push('braucht Hauptstadt');
+        if (c.ore < def.costOre) reasons.push('zu wenig Erz');
+        if (c.goods < def.costGoods) reasons.push('zu wenig Güter');
+        const spot = reasons.length === 0 ? findFreeBuildSpot(c, local, type, 0) : null;
+        if (reasons.length === 0 && !spot) reasons.push('kein freier Bauplatz');
+        const dims = footprintDimsFor(type, 0);
+        const cellPx = Math.max(8, Math.min(20, Math.floor(72 / Math.max(dims.w, dims.h))));
+        const stats: string[] = [
+          `⬡ ${def.costOre} · ⚙ ${def.costGoods}`,
+          def.energyProduce ? `⚡ +${def.energyProduce}/Tag` : def.energyUse ? `⚡ −${def.energyUse}/Tag` : '⚡ 0',
+          def.populationUse ? `👥 ${def.populationUse} Arbeiter` : '👥 passiv',
+        ];
+        if (def.foodProduce) stats.push(`🌿 +${def.foodProduce}/Tag`);
+        if (def.goodsProduce) stats.push(`⚙ +${def.goodsProduce}/Tag (−${def.oreInput ?? 3} ⬡)`);
+        if (def.housing) stats.push(`🏠 +${def.housing} Wohnraum`);
+        if (def.storageBonus) stats.push(`📦 +${def.storageBonus} Lager`);
+        if (type === 'MINE') stats.push('⬡ 3–5/Tag nach Reichtum');
+      const techFor: Record<BuildingType, string[]> = {
+        HYDROPONICS: ['optimized_hydroponics'], GEO_HYDRO: ['optimized_hydroponics'],
+        FARM: ['optimized_crops'], ALGAE_FARM: ['industrial_algae'],
+        CLIMATE_GREENHOUSE: ['efficient_climate'], THERMAL_GREENHOUSE: ['efficient_climate'],
+      } as Record<BuildingType, string[]>;
+      for (const rid of techFor[type] ?? []) {
+        const rd = RESEARCH_DEFS.find((r) => r.id === rid);
+        if (rd) stats.push(`🔬 ${rd.labelDe}${hasResearch(colony, rid) ? ' ✓' : ''}`);
+      }
+      if (def.foodProduce) {
+        const rd = RESEARCH_DEFS.find((r) => r.id === 'automated_food');
+        if (rd) stats.push(`🔬 Automatisierung: −1 Arbeiter${hasResearch(colony, 'automated_food') ? ' ✓' : ''}`);
+      }
+        stats.push(`⏱ ${def.buildDays} Tage · ${def.footprintW}×${def.footprintH}`);
+        return `<div class="build-tile ${reasons.length ? 'disabled' : ''}" data-build-tile="${type}">
+          <canvas class="build-thumb" data-thumb="${type}" width="${dims.w * cellPx + 8}" height="${dims.h * cellPx + 8}"></canvas>
+          <div class="bt-name">${def.labelDe}</div>
+          <div class="bt-stats">${stats.join('<br>')}</div>
+          <button data-build-order="${type}" ${reasons.length ? 'disabled' : ''}>Bauen</button>
+          ${reasons.length ? `<div class="bt-reason">${reasons.join(', ')}</div>` : ''}
+        </div>`;
+      };
+      const constructionRows = c.buildings.filter((b) => isUnderConstruction(b)).map((b) => {
+        const st = buildingStatus(c, local, b);
+        return `<div class="legend" style="grid-template-columns:1fr auto"><span><b>${st.def.labelDe}</b> (${b.x}, ${b.y}) — ${st.constructionStageLabel}, noch ${st.buildDaysRemaining}/${st.buildDaysTotal} Tag(e)</span><span class="n"><button data-cancel-build="${b.id}">Abbrechen (voll erstattet)</button></span></div>`;
+      }).join('');
+      const buildingRows = c.buildings.map((b) => {
+        const st = buildingStatus(c, local, b);
+        return `<div class="legend" style="grid-template-columns:1fr auto"><span><b>${st.def.labelDe}</b> (${b.x}, ${b.y})${b.zone ? ` · ${ZONE_LABELS_DE[b.zone]} Stufe ${b.zoneLevel ?? 1}` : ''}${st.underConstruction ? ` · im Bau (${st.constructionStageLabel})` : st.reasons.length ? ` · ⚠ ${st.reasons[0]}` : ' · ✓'}</span><span class="n"><button data-building-info="${b.id}">Status</button></span></div>`;
+      }).join('');
+      const zoneCounts = ZONE_TYPES.map((zt) => zoneList(c).filter((z) => z.type === zt).length);
+      const resbar = (label: string, val: number, cap: number, color: string): string => {
+        const pct = cap > 0 ? Math.min(100, Math.max(0, (val / cap) * 100)) : 0;
+        return `<div class="resbar-row"><span>${label}</span><div class="resbar"><div style="width:${pct.toFixed(1)}%;background:${color}"></div></div><span class="resbar-val">${Math.floor(val)} / ${cap}</span></div>`;
+      };
+      const speedBtn = (lvl: number, label: string) =>
+        `<button data-mgmt-speed="${lvl}" class="${this.speedLevel === lvl ? 'active' : ''}">${label}</button>`;
+      root.innerHTML = `
+        <div class="modal-overlay">
+          <div class="modal-box" style="width:min(680px,94vw)" role="dialog" aria-modal="true" aria-label="Kolonieverwaltung">
+            <div class="row modal-head">
+              <h2>🏛 Kolonieverwaltung <span class="modal-sub">${escapeHtml(colonyDisplayName(c, this.state.activeColonyIndex ?? 0))} · Tile (${local.parentTileX}, ${local.parentTileY}) · Tag ${c.tick}</span></h2>
+              <button data-close-management>✕ Schließen</button>
+            </div>
+            <div class="row" style="align-items:center;margin:4px 0 8px">
+              <label for="mgmt-colony-name">Koloniename:</label>
+              <input id="mgmt-colony-name" type="text" maxlength="40" style="flex:1;background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px" value="${escapeHtml(c.name ?? '')}" placeholder="${escapeHtml(colonyDisplayName(c, this.state.activeColonyIndex ?? 0))}">
+              <button data-save-colony-name>Speichern</button>
+            </div>
+            <div class="row speedrow">
+              ${speedBtn(0, '⏸ Pause')}${speedBtn(1, '×1')}${speedBtn(2, '×2')}${speedBtn(3, '×3')}
+              <button data-mgmt-tick class="primary">▶ Nächster Tag</button>
+              <button data-open-notifications>⚠️ Meldungen (${this.notificationsNow().length})</button>
+              <button data-goto-buildplace>🏗 Bauplatzansicht (lokale Karte)</button>
+            </div>
+            <h3>Ressourcen</h3>
+            ${resbar('⬡ Erz', c.ore, storageCapacity(c), '#f59e0b')}
+            ${resbar('⚙ Güter', c.goods, storageCapacity(c), '#38bdf8')}
+            ${resbar('🌿 Nahrung', fs.stock, fs.capacity, '#4ade80')}
+            <canvas id="mgmt-balance-chart" width="640" height="118" style="width:100%;margin-top:6px"></canvas>
+            <p><small>Tagesbilanz heute (Produktion − Verbrauch ± Handel), Balken ab der Nulllinie: grün/farbig = Überschuss, rot = Defizit.</small></p>
+            <h3>Übersicht</h3>
+            <div class="kv">
+              <span class="k">Bevölkerung</span><span class="v">${c.population} / ${housingCapacity(c)} Wohnraum · ${staff.free} frei · ${staff.assigned}/${staff.required} Personal</span>
+              <span class="k">Zufriedenheit</span><span class="v">${fs.satisfaction} %${fs.rationing ? ' (Notrationierung!)' : ''}</span>
+                  <span class="k">Energie</span><span class="v">${e.used} verbraucht / ${e.produced} erzeugt (Netto ${e.net >= 0 ? '+' : ''}${e.net})</span>
+              <span class="k">Tagesbilanz</span><span class="v">Erz ${bal.ore >= 0 ? '+' : ''}${Math.round(bal.ore * 10) / 10} · Güter ${bal.goods >= 0 ? '+' : ''}${Math.round(bal.goods * 10) / 10} · Nahrung ${bal.food >= 0 ? '+' : ''}${Math.round(bal.food * 10) / 10} · Energie ${bal.energy >= 0 ? '+' : ''}${bal.energy}</span>
+            </div>
+            <h3>Bevölkerung &amp; Nahrungsversorgung</h3>
+            <div class="kv">
+              <span class="k">Nahrungsvorrat</span><span class="v">${Math.floor(fs.stock)} / ${fs.capacity} · Reichweite ${fs.rangeDays === null ? '∞' : `${fs.rangeDays} Tage`}</span>
+              <span class="k">Produktion</span><span class="v">+${Math.round(fs.production * 10) / 10}/Tag${fs.tradeDelta ? ` · Handel ${fs.tradeDelta > 0 ? '+' : ''}${fs.tradeDelta}` : ''}</span>
+              <span class="k">Verbrauch</span><span class="v">${Math.round(fs.consumptionEffective * 10) / 10}/Tag${fs.rationing ? ` (Notrationierung, normal ${fs.consumptionNormal})` : ''}</span>
+              <span class="k">Bilanz</span><span class="v" style="color:${fs.balance > 0 ? 'var(--ok)' : fs.balance < 0 ? 'var(--err)' : 'var(--accent)'}">${fs.balance > 0 ? '+' : ''}${Math.round(fs.balance * 10) / 10}/Tag — Wachstum ${fs.balance > 0 && !fs.rationing ? 'möglich ✓' : 'gestoppt'}</span>
+            </div>
+            <h3>Baumenü (manuelle Spezialgebäude)</h3>
+            <div class="build-grid">${manualTypes.map(buildTile).join('')}</div>
+            <p><small>🏠 Wohnhäuser und 🏭 Fabriken entstehen automatisch über Zonen (unten ausweisen). Mine/Kraftwerk/Hydroponik/Lager/Logistik werden hier direkt gebaut — der Bauplatz wird automatisch gesucht, die Bauphasen laufen wie gewohnt.</small></p>
+            <h3>Laufende Bauaufträge</h3>
+            ${constructionRows || '<p class="modal-ok">Keine Baustellen.</p>'}
+            <h3>Gebäude (${c.buildings.length})</h3>
+            ${buildingRows || '<p>Noch keine Gebäude — erst das Gründungsgebäude (Koloniezentrum/Außenposten) bauen.</p>'}
+            <h3>Zonen (${zoneCounts[0]} Wohnen · ${zoneCounts[1]} Gewerbe · ${zoneCounts[2]} Industrie)</h3>
+            <div class="row">
+              <button data-zone-auto="RESIDENTIAL">🏠 Wohnzone am Zentrum (+6×6)</button>
+              <button data-zone-auto="COMMERCIAL">🏪 Gewerbezone am Zentrum</button>
+              <button data-zone-auto="INDUSTRIAL">🏭 Industriezone am Zentrum</button>
+            </div>
+            <div class="row">
+              <button data-zone-clear-type="RESIDENTIAL">Wohnzone aufheben</button>
+              <button data-zone-clear-type="COMMERCIAL">Gewerbezone aufheben</button>
+              <button data-zone-clear-type="INDUSTRIAL">Industriezone aufheben</button>
+            </div>
+            <p><small>Zonen werden um das Gründungsgebäude ausgewiesen und automatisch bebaut (Nachfrage/Straßen beachten). Zum freien Zeichnen die lokale Karte über das Gebäudefenster nicht nötig — im Experiment ersetzt die Verwaltung die lokale Bauansicht.</small></p>
+          </div>
+        </div>`;
+      root.querySelector<HTMLDivElement>('.modal-overlay')?.addEventListener('click', (ev) => {
+        if (ev.target === ev.currentTarget) this.closeManagement();
+      });
+      root.querySelector<HTMLButtonElement>('[data-close-management]')?.addEventListener('click', () => this.closeManagement());
+      root.querySelectorAll<HTMLButtonElement>('[data-mgmt-speed]').forEach((btn) =>
+        btn.addEventListener('click', () => { this.setSpeed(Number(btn.dataset.mgmtSpeed)); this.renderModal(); }));
+      root.querySelector<HTMLButtonElement>('[data-mgmt-tick]')?.addEventListener('click', () => this.doTick());
+      root.querySelector<HTMLButtonElement>('[data-goto-buildplace]')?.addEventListener('click', () => this.openBuildPlace());
+      const saveColonyName = () => {
+        const inp = document.getElementById('mgmt-colony-name') as HTMLInputElement | null;
+        if (!inp) return;
+        const applied = setColonyName(c, inp.value);
+        this.colonyMsg = applied ? `Kolonie umbenannt in „${applied}“.` : 'Koloniename zurückgesetzt (Standardname).';
+        this.refresh();
+      };
+      root.querySelector<HTMLButtonElement>('[data-save-colony-name]')?.addEventListener('click', saveColonyName);
+      document.getElementById('mgmt-colony-name')?.addEventListener('keydown', (ev) => {
+        if ((ev as KeyboardEvent).key === 'Enter') saveColonyName();
+      });
+      root.querySelector<HTMLButtonElement>('[data-open-notifications]')?.addEventListener('click', () => {
+        this.notificationsOpen = true;
+        this.renderModal();
+      });
+      root.querySelectorAll<HTMLButtonElement>('[data-build-order]').forEach((btn) =>
+        btn.addEventListener('click', () => this.buildFromManagement(btn.dataset.buildOrder as BuildingType)));
+      root.querySelectorAll<HTMLButtonElement>('[data-cancel-build]').forEach((btn) =>
+        btn.addEventListener('click', () => {
+          const b = c.buildings.find((x) => x.id === Number(btn.dataset.cancelBuild));
+          if (b) {
+            const def = BUILDING_DEFS[b.type];
+            c.ore += def.costOre; c.goods += def.costGoods;
+            removeBuilding(c, b.id);
+            this.colonyMsg = `${def.labelDe} abgebrochen (Kosten erstattet).`;
+          }
+          this.refresh();
+        }));
+      root.querySelectorAll<HTMLButtonElement>('[data-building-info]').forEach((btn) =>
+        btn.addEventListener('click', () => this.openBuildingInfo(Number(btn.dataset.buildingInfo))));
+      root.querySelectorAll<HTMLButtonElement>('[data-zone-auto]').forEach((btn) =>
+        btn.addEventListener('click', () => this.designateZoneAroundCenter(btn.dataset.zoneAuto as ZoneType)));
+      root.querySelectorAll<HTMLButtonElement>('[data-zone-clear-type]').forEach((btn) =>
+        btn.addEventListener('click', () => {
+          const zt = btn.dataset.zoneClearType as ZoneType;
+          let n = 0;
+          for (const z of [...zoneList(c)]) {
+            if (z.type === zt && setZone(c, local, z.x, z.y, null).ok) n++;
+          }
+          this.colonyMsg = `${ZONE_LABELS_DE[zt]} aufgehoben (${n} Kacheln).`;
+          this.refresh();
+        }));
+      // Kachel-Vorschaubilder mit der echten Gebäudegrafik zeichnen.
+      root.querySelectorAll<HTMLCanvasElement>('canvas[data-thumb]').forEach((cv) => {
+        const type = cv.dataset.thumb as BuildingType;
+        const dims = footprintDimsFor(type, 0);
+        const cellPx = Math.max(8, Math.min(20, Math.floor(72 / Math.max(dims.w, dims.h))));
+        const g = cv.getContext('2d');
+        if (g) drawBuildingArt(g, { id: 42, type, x: 1, y: 1 }, 4, 4, cellPx);
+      });
+      // Tagesbilanz-Diagramm.
+      const chartCv = document.getElementById('mgmt-balance-chart') as HTMLCanvasElement | null;
+      if (chartCv) this.drawBalanceChart(chartCv, bal);
+      // Mouseover-Erklärung zu den Bau-Kacheln.
+      const tip = document.getElementById('hover-tip');
+      if (tip) {
+        root.querySelectorAll<HTMLElement>('[data-build-tile]').forEach((tile) => {
+          const type = tile.dataset.buildTile as BuildingType;
+          const def = BUILDING_DEFS[type];
+          const moveTip = (ev: MouseEvent) => {
+            const x = Math.min(window.innerWidth - 336, ev.clientX + 14);
+            const y = Math.min(window.innerHeight - 190, ev.clientY + 14);
+            tip.style.left = `${Math.max(6, x)}px`;
+            tip.style.top = `${Math.max(6, y)}px`;
+          };
+          tile.addEventListener('mouseenter', (ev) => {
+            const req: string[] = [];
+            if (def.requiredPlanetKind) req.push(`Nur auf Planetentyp: ${def.requiredPlanetKind}`);
+            if (type === 'MINE') req.push('Ankerfeld mit Erzreichtum ≥ 40');
+            if (!(['POWER_PLANT', 'STORAGE', 'LOGISTICS_HUB', 'COLONY_CENTER', 'OUTPOST'] as BuildingType[]).includes(type)) req.push('Straßenverbindung nötig');
+            tip.textContent = `${def.labelDe}\n${def.description}\n—\nKosten: ${def.costOre} Erz · ${def.costGoods} Güter · Bauzeit ${def.buildDays} Tage\nEnergie: ${def.energyProduce ? `+${def.energyProduce}` : `−${def.energyUse}`} · Personal: ${def.populationUse ? `${def.populationUse} Arbeiter` : 'passiv'}${req.length ? `\nVoraussetzung: ${req.join(', ')}` : ''}`;
+            tip.classList.remove('hidden');
+            moveTip(ev);
+          });
+          tile.addEventListener('mousemove', moveTip);
+          tile.addEventListener('mouseleave', () => tip.classList.add('hidden'));
+        });
+      }
+      return;
+    }
+    root.innerHTML = '';
   }
 
   // ---------- Speichern / Laden ----------
@@ -545,7 +1594,8 @@ class App {
     this.world = state.world ? deserializeWorld(state.world) : null;
     this.selectedPlanetId = state.selectedPlanetId;
     this.selectedTile = state.landingTileIndex ?? null;
-    this.view = state.colonies.length ? 'colony' : state.world ? 'world' : 'system';
+    this.view = state.world ? 'world' : 'system';
+    this.managementOpen = false;
     this.stopAutoplay();
     this.refresh();
   }
@@ -561,7 +1611,7 @@ class App {
     try {
       this.world = enterPlanet(this.state, planet.id);
       this.selectedTile = this.state.landingTileIndex ?? null;
-      this.view = 'world';
+      this.view = 'orbit'; // Hierarchie: System -> Orbit -> Planetenoberfläche
       const w = this.world;
       this.setStatus(
         `Welt „${planet.name}" generiert: ${w.fields.width}×${w.fields.height}, `
@@ -582,10 +1632,21 @@ class App {
     if (this.selectedTile === null) return;
     const existed = this.state.colonies.some((c) => c.tileIndex === this.selectedTile);
     landAt(this.state, this.selectedTile);
-    this.view = 'colony';
+    // Neue Verwaltung: auf der Planetenoberfläche bleiben, Kolonieverwaltung öffnen.
+    const founding = this.state.colony
+      ? foundingRequiredFor(this.state.colony, planetHasColonyCenter(this.state.colonies))
+      : null;
+    if (founding) this.tool = founding;
+    this.managementOpen = true;
+    this.selectedBuildingId = null;
+    this.notificationsOpen = false;
     this.setStatus(existed
       ? `Kolonie an Tile ${this.selectedTile} geöffnet (bestehende Kolonie, keine Neugründung).`
-      : 'Landung erfolgt. Kolonie gegründet — baue zuerst ein Kraftwerk. Bestehende Kolonien bleiben erhalten.');
+      : founding === 'COLONY_CENTER'
+        ? 'Landung erfolgt. Kolonie gegründet (Einflussgebiet 3×3 gelb markiert) — baue in der Kolonieverwaltung zuerst das Koloniezentrum (Hauptstadt). Bestehende Kolonien bleiben erhalten.'
+        : founding === 'OUTPOST'
+          ? 'Landung erfolgt. Kolonie gegründet (Einflussgebiet 3×3 gelb markiert) — baue in der Kolonieverwaltung zuerst einen Außenposten. Bestehende Kolonien bleiben erhalten.'
+          : 'Landung erfolgt. Kolonie gegründet. Bestehende Kolonien bleiben erhalten.');
     this.refresh();
   }
 
@@ -602,27 +1663,46 @@ class App {
     const trade = applyPlanetTrade(records.map((r) => r.colony), tickDay);
     // 2) Jede Kolonie tickt einzeln (lokale Regeln: Förderung/Produktion/Wachstum).
     let minedTotal = 0, producedTotal = 0, connectedTotal = 0;
-    for (const rec of records) {
-      const rep = tickColony(rec.colony, rec.local);
+    for (const [recIdx, rec] of records.entries()) {
+      const rep = tickColony(rec.colony, rec.local, { foodTradeDelta: trade.perColonyFood.get(recIdx) ?? 0 });
       minedTotal += rep.minedOre;
       producedTotal += rep.producedGoods;
       connectedTotal += rep.connectedBuildings;
     }
+    // Zonenentwicklung (automatische Bebauung/Auf-/Abstieg) nach dem Tick.
+    let zoneTxt = '';
+    for (const rec of records) {
+      const dev = developZones(rec.colony, rec.local, { planetKind: this.currentPlanetKind() });
+      const parts: string[] = [];
+      if (dev.placed.length) parts.push(`${dev.placed.length} neu bebaut`);
+      if (dev.upgraded.length) parts.push(`${dev.upgraded.length} aufgestiegen`);
+      if (dev.downgraded.length) parts.push(`${dev.downgraded.length} zurückgestuft`);
+      if (dev.abandoned.length) parts.push(`${dev.abandoned.length} aufgegeben`);
+      if (parts.length) zoneTxt += ` Zonen: ${parts.join(', ')}.`;
+    }
+    // Orbit-Nachschub: jede Orbitalstation liefert +1 Gut/Tag an die Hauptstadt.
+    const stationCount = structuresForPlanet(this.state, this.state.selectedPlanetId ?? 0)
+      .filter((s) => s.type === 'ORBITAL_STATION').length;
+    if (stationCount > 0) {
+      const capColony = capitalColonyOf(this.state);
+      if (capColony) capColony.goods = Math.min(storageCapacity(capColony), capColony.goods + stationCount * STATION_GOODS_PER_DAY);
+    }
     const active = activeColony(this.state);
     const activeIdx = this.state.activeColonyIndex ?? 0;
     const flowTxt = trade.flows.length
-      ? ` Handel: ${trade.flows.map((f) => `K${f.fromColony + 1}→K${f.toColony + 1} (${f.ore} Erz${f.goods ? `, ${f.goods} Güter` : ''})`).join(', ')}.`
+      ? ` Handel: ${trade.flows.map((f) => `K${f.fromColony + 1}→K${f.toColony + 1} (${f.ore} Erz${f.goods ? `, ${f.goods} Güter` : ''}${f.food ? `, ${f.food} Nahrung` : ''})`).join(', ')}.`
       : '';
     const activeTradeOre = trade.perColonyOre.get(activeIdx) ?? 0;
     const activeTradeGoods = trade.perColonyGoods.get(activeIdx) ?? 0;
     this.colonyMsg = `Tag ${active?.colony.tick ?? tickDay}: ${records.length} Kolonie(n) — gesamt +${minedTotal} Erz, +${producedTotal} Güter${activeTradeOre !== 0 || activeTradeGoods !== 0 ? ` (diese: ${activeTradeOre >= 0 ? '+' : ''}${activeTradeOre} Erz, ${activeTradeGoods >= 0 ? '+' : ''}${activeTradeGoods} Güter Handel)` : ''}; ${connectedTotal} Gebäude verbunden.${flowTxt}`;
     this.updateResourceBar();
     this.renderPanel();
+    this.renderModal();
   }
 
   /** Aktive Kolonie wechseln (Zeiger + Legacy-Sync + Netz auffrischen). */
-  private selectColony(index: number): void {
-    if (index < 0 || index >= this.state.colonies.length) return;
+  /** Kolonie aktiv setzen (ohne Ansicht zu wechseln). */
+  private activateColony(index: number): void {
     this.state.activeColonyIndex = index;
     syncLegacyFields(this.state);
     const seed = this.world?.seeds.world ?? 0;
@@ -630,6 +1710,30 @@ class App {
       this.state.colonies.map((c) => ({ local: c.local, colony: c.colony })), seed,
     );
     this.selectedTile = this.state.landingTileIndex ?? null;
+  }
+
+  /** Standardweg über die Oberfläche: Kolonieverwaltung öffnen (Ansicht bleibt). */
+  private selectColony(index: number): void {
+    if (index < 0 || index >= this.state.colonies.length) return;
+    this.activateColony(index);
+    const fr = foundingRequiredFor(this.state.colonies[index].colony, planetHasColonyCenter(this.state.colonies));
+    if (fr) this.tool = fr;
+    this.managementOpen = true;
+    this.selectedBuildingId = null;
+    this.notificationsOpen = false;
+    this.refresh();
+  }
+
+  /** Alternative: Bauplatzansicht (lokale Karte wie in der Ursprungsversion) öffnen. */
+  private openBuildPlace(index?: number): void {
+    const idx = index ?? (this.state.activeColonyIndex ?? 0);
+    if (idx < 0 || idx >= this.state.colonies.length) return;
+    this.activateColony(idx);
+    const fr = foundingRequiredFor(this.state.colonies[idx].colony, planetHasColonyCenter(this.state.colonies));
+    if (fr) this.tool = fr;
+    this.managementOpen = false;
+    this.selectedBuildingId = null;
+    this.notificationsOpen = false;
     this.view = 'colony';
     this.colonyView.resetCamera();
     this.refresh();
@@ -645,6 +1749,7 @@ class App {
     const ms = speedIntervalMs(this.speedLevel);
     if (ms > 0) this.autoTimer = window.setInterval(() => this.doTick(), ms);
     this.renderPanel();
+    this.updateNav();
   }
 
   private toggleAutoplay(): void {
@@ -673,57 +1778,394 @@ class App {
     this.updateResourceBar();
     this.draw();
     this.renderPanel();
+    this.renderModal();
+    this.syncBuildBar();
     el<HTMLSpanElement>('seed-text').textContent = `System-Seed: ${this.state.systemSeed}`;
   }
 
   private draw(): void {
+    if (this.view !== 'orbit' && this.orbit3dVisible) {
+      this.orbit3d?.setVisible(false);
+      const gc = document.getElementById('game-canvas');
+      if (gc) gc.style.display = '';
+      this.orbit3dVisible = false;
+    }
+    if (this.view !== 'system' && this.system3dVisible) {
+      this.system3d?.setVisible(false);
+      const gc = document.getElementById('game-canvas');
+      if (gc) gc.style.display = '';
+      this.system3dVisible = false;
+      this.system3d?.cancelFocus();
+      this.system3dFlyPlanetId = null;
+    }
     if (this.view === 'system') {
-      this.systemView.draw(this.ctx, this.state.system, {
-        selectedPlanetId: this.selectedPlanetId, hoverPlanetId: this.hoverPlanetId,
-      });
+      this.drawSystem();
+    } else if (this.view === 'orbit') {
+      this.drawOrbit();
     } else if (this.view === 'world') {
       if (this.world) {
         this.worldView.draw(this.ctx, this.world, {
           selectedTile: this.selectedTile, hoverTile: this.hoverTile, showSuitability: this.showSuitability,
+          showInfluence: this.showInfluence, showColonies: this.showColonies, showRoutes: this.showRoutes,
+          hydrologyOverlay: this.hydrologyOverlay,
           colonyTile: this.state.colony ? (this.state.landingTileIndex ?? null) : null,
           planetColonies: this.planetColonies(),
-          timeSec: performance.now() / 1000,
+          timeSec: this.vehicleTimeSec,
         });
       }
     } else if (this.view === 'colony' && this.state.local) {
       this.colonyView.draw(this.ctx, this.state.local, this.state.colony ?? null, {
         hoverCell: this.hoverCell, selectedTool: this.tool, showResourceOverlay: this.showResourceOverlay,
-        timeSec: performance.now() / 1000, routeSource: this.routeSourceCell,
+        timeSec: this.vehicleTimeSec, routeSource: this.routeSourceCell,
         colonyCenterExists: planetHasColonyCenter(this.state.colonies),
+        foundingRequired: this.state.colony
+          ? foundingRequiredFor(this.state.colony, planetHasColonyCenter(this.state.colonies))
+          : null,
+        pendingRotation: this.pendingRotation,
       });
     }
+  }
+
+  /** Sonnensystem: Three.js-3D (mit 2D-Fallback, wenn WebGL nicht verfügbar ist). */
+  private drawSystem(): void {
+    if (!this.system3d && !this.system3dFailed) {
+      try {
+        const stage = document.getElementById('stage');
+        if (stage) {
+          this.system3d = new SystemView3D(
+            stage,
+            (result) => {
+              const id = result?.planetId ?? null;
+              this.selectedPlanetId = id;
+              this.state.selectedPlanetId = id;
+              if (id !== null) this.system3d?.focusPlanet(id);
+              else this.system3d?.clearFocus();
+              this.refresh();
+            },
+            (planetId) => {
+              if (planetId !== this.hoverPlanetId) {
+                this.hoverPlanetId = planetId;
+                this.draw();
+              }
+            },
+          );
+          // Nahtlose Übergabe: Mausrad-Anflug ans Orbit → Orbitalansicht desselben Planeten.
+          this.system3d.onArrive = (planetId) => {
+            this.selectedPlanetId = planetId;
+            this.state.selectedPlanetId = planetId;
+            this.selectedOrbitalId = null;
+            this.selectedColonyOrbitIndex = null;
+            this.system3dFlyPlanetId = null;
+            this.setStatus(`Orbitansicht: ${this.state.system.planets.find((p) => p.id === planetId)?.name ?? 'Planet'}`);
+            this.view = 'orbit';
+            this.refresh();
+          };
+          // Rückweg: Zoom-out aus der Orbitalansicht → zurück ins Sonnensystem (fokussiert).
+          this.system3d.onZoomOutToSystem = () => {
+            this.view = 'system';
+            this.orbitZoomOutPending = true;
+            const pid = this.selectedPlanetId;
+            if (pid !== null) this.system3d?.focusPlanet(pid);
+            this.refresh();
+          };
+        }
+      } catch {
+        this.system3dFailed = true;
+      }
+    }
+    const gc = document.getElementById('game-canvas');
+    if (this.system3d) {
+      if (gc) gc.style.display = 'none';
+      const now = performance.now();
+      const dt = this.lastSystemFrameMs ? Math.min(0.1, (now - this.lastSystemFrameMs) / 1000) : 0;
+      this.lastSystemFrameMs = now;
+      this.system3d.setVisible(true);
+      this.system3dVisible = true;
+      const stage = document.getElementById('stage');
+      if (stage) this.system3d.resize(stage);
+      this.system3d.setDisplayOptions({
+        showLabels: this.systemShowLabels,
+        showOrbits: this.systemShowOrbits,
+        enlargedPlanets: this.systemEnlargedPlanets,
+      });
+      this.system3d.show({
+        system: this.state.system,
+        seed: hashStringToUint32(this.state.systemSeed),
+        selectedPlanetId: this.selectedPlanetId,
+        hoverPlanetId: this.hoverPlanetId,
+        showLabels: this.systemShowLabels,
+        showOrbits: this.systemShowOrbits,
+        enlargedPlanets: this.systemEnlargedPlanets,
+      }, dt);
+      return;
+    }
+    if (gc) gc.style.display = '';
+    this.systemView.draw(this.ctx, this.state.system, {
+      selectedPlanetId: this.selectedPlanetId, hoverPlanetId: this.hoverPlanetId,
+    });
+  }
+
+  /** Orbitansicht: Three.js-3D (mit 2D-Fallback, wenn WebGL nicht verfügbar ist). */
+  private drawOrbit(): void {
+    if (!this.orbit3d && !this.orbit3dFailed) {
+      try {
+        const stage = document.getElementById('stage');
+        if (stage) {
+          this.orbit3d = new OrbitView3D(stage, (result) => {
+            if (result?.kind === 'colony') {
+              this.selectedColonyOrbitIndex = result.index;
+              this.selectedOrbitalId = null;
+            } else {
+              this.selectedOrbitalId = result?.kind === 'structure' ? result.id : null;
+              this.selectedColonyOrbitIndex = null;
+            }
+            this.draw();
+            this.renderOrbitPanel();
+          });
+          // Rückweg: Mausrad-Zoom-out über die Obergrenze → Sonnensystem (fokussiert).
+          this.orbit3d.onZoomOut = () => {
+            const pid = this.selectedPlanetId;
+            this.view = 'system';
+            this.orbitZoomOutPending = true;
+            if (pid !== null) this.system3d?.focusPlanet(pid);
+            else this.system3d?.resetView();
+            this.refresh();
+          };
+        }
+      } catch {
+        this.orbit3dFailed = true;
+      }
+    }
+    const gc = document.getElementById('game-canvas');
+    if (this.orbit3d) {
+      if (gc) gc.style.display = 'none';
+      const now = performance.now();
+      const dt = this.lastOrbitFrameMs ? Math.min(0.1, (now - this.lastOrbitFrameMs) / 1000) : 0;
+      this.lastOrbitFrameMs = now;
+      this.orbit3d.setVisible(true);
+      this.orbit3dVisible = true;
+      const stage = document.getElementById('stage');
+      if (stage) this.orbit3d.resize(stage);
+      const planet = this.state.system.planets[this.state.selectedPlanetId ?? 0];
+      this.orbit3d.show({
+        planetId: planet?.id ?? 0,
+        planetName: planet?.name ?? '',
+        kind: this.currentPlanetKind(),
+        seed: planetTextureSeed(hashStringToUint32(this.state.systemSeed), planet?.id ?? 0),
+        moons: planet?.moons ?? [],
+        planetRadiusKm: planet?.radiusKm ?? 6371,
+        structures: structuresForPlanet(this.state, planet?.id ?? 0),
+        selectedId: this.selectedOrbitalId,
+        selectedColonyIndex: this.selectedColonyOrbitIndex,
+        colonies: this.state.colonies.map((r, i) => ({
+          index: i,
+          tileX: r.local.parentTileX, tileY: r.local.parentTileY,
+          population: r.colony.population,
+          width: this.world?.fields.width ?? 129, height: this.world?.fields.height ?? 129,
+        })),
+      }, dt);
+      return;
+    }
+    if (gc) gc.style.display = '';
+    this.drawOrbit2D();
+  }
+
+  private drawOrbit2D(): void {
+    const ctx = this.ctx;
+    const W = ctx.canvas.width, H = ctx.canvas.height;
+    ctx.fillStyle = '#05070d';
+    ctx.fillRect(0, 0, W, H);
+    // Sterne (deterministisch gehasht)
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    for (let i = 0; i < 160; i++) {
+      const sx = hash01(i, 7, 13, 5) * W;
+      const sy = hash01(i, 11, 3, 9) * H;
+      const r = hash01(i, 17, 19, 23) < 0.12 ? 1.8 : 0.9;
+      ctx.fillRect(sx, sy, r, r);
+    }
+    const planet = this.state.system.planets[this.state.selectedPlanetId ?? 0];
+    const kind = this.currentPlanetKind();
+    const colors: Record<string, string> = {
+      ROCKY: '#8a8d93', LAVA: '#e06a2c', DESERT: '#d9b45b', ICE: '#bfe3f2', EARTH_LIKE: '#3a9a8c', OCEAN: '#2f7fc4',
+    };
+    const cx = W / 2, cy = H / 2;
+    const R = Math.min(W, H) * 0.26;
+    const structures = structuresForPlanet(this.state, this.state.selectedPlanetId ?? 0);
+    const slotsTotal = Math.max(4, structures.length + 1);
+    this.orbitHitboxes = [];
+    // Orbitringe + freie Slots
+    for (let slot = 0; slot < slotsTotal; slot++) {
+      const rad = R + 44 + slot * 26;
+      ctx.strokeStyle = 'rgba(180,200,230,0.18)';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rad, rad * 0.62, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    // Planet
+    ctx.fillStyle = colors[kind] ?? '#888';
+    ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.beginPath(); ctx.ellipse(cx + R * 0.45, cy, R * 0.55, R * 0.98, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(140,200,255,0.55)';
+    ctx.beginPath(); ctx.arc(cx, cy, R + 3, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#d7e1f2';
+    ctx.font = 'bold 15px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(planet?.name ?? 'Planet', cx, cy + R + 26);
+    ctx.font = '11px sans-serif';
+    ctx.fillStyle = '#8fa3c4';
+    ctx.fillText(`${PLANET_ZONE_MODIFIERS[kind].labelDe} · ${planet?.meanTempK ?? '?'} K`, cx, cy + R + 42);
+    // Strukturen auf ihren Slots
+    const iconColor: Record<string, string> = { SPACE_DOCK: '#cbd5e1', ORBITAL_STATION: '#facc15', SOLAR_ARRAY: '#60a5fa' };
+    const iconLetter: Record<string, string> = { SPACE_DOCK: 'D', ORBITAL_STATION: 'S', SOLAR_ARRAY: '☀' };
+    for (const s of structures) {
+      const rad = R + 44 + s.slot * 26;
+      const ang = s.slot * 2.399963 + 0.6;
+      const px = cx + Math.cos(ang) * rad;
+      const py = cy + Math.sin(ang) * rad * 0.62;
+      this.orbitHitboxes.push({ x: px, y: py, id: s.id });
+      ctx.fillStyle = iconColor[s.type] ?? '#fff';
+      ctx.fillRect(px - 15, py - 10, 30, 20);
+      ctx.strokeStyle = this.selectedOrbitalId === s.id ? '#ffb454' : 'rgba(10,16,28,0.8)';
+      ctx.lineWidth = this.selectedOrbitalId === s.id ? 3 : 1;
+      ctx.strokeRect(px - 15, py - 10, 30, 20);
+      ctx.lineWidth = 1;
+      ctx.fillStyle = '#0b101c';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.fillText(iconLetter[s.type] ?? '?', px, py + 4);
+    }
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#8fa3c4';
+    ctx.font = '12px sans-serif';
+    ctx.fillText(`${planet?.name ?? 'Planet'} — Orbit · Strukturen anklicken oder rechts verwalten`, 12, 18);
+  }
+
+  /** Rechtes Panel der Orbitansicht: Orbitalinfrastruktur bauen/verwalten (unabhängig von der Oberfläche). */
+  private renderOrbitPanel(): void {
+    const planet = this.state.system.planets[this.state.selectedPlanetId ?? 0];
+    const kind = this.currentPlanetKind();
+    const pid = this.state.selectedPlanetId ?? 0;
+    const structures = structuresForPlanet(this.state, pid);
+    const capital = capitalColonyOf(this.state);
+    const hasDock = structures.some((s) => s.type === 'SPACE_DOCK');
+    const selected = structures.find((s) => s.id === this.selectedOrbitalId) ?? null;
+    const buildBtn = (type: OrbitalBuildingType): string => {
+      const def = ORBITAL_DEFS[type];
+      const reasons: string[] = [];
+      if (!capital) reasons.push('keine Hauptstadt');
+      if (type !== 'SPACE_DOCK' && !hasDock) reasons.push('Raumdock nötig');
+      if (capital && capital.ore < def.costOre) reasons.push('zu wenig Erz');
+      if (capital && capital.goods < def.costGoods) reasons.push('zu wenig Güter');
+      const disabled = reasons.length > 0;
+      return `<div class="legend" style="grid-template-columns:1fr auto">
+        <span><b>${def.labelDe}</b> <small style="color:var(--muted)">${def.description}</small></span>
+        <span class="n"><button data-build-orbital="${type}" ${disabled ? 'disabled' : ''}>Bauen · ${def.costOre} Erz/${def.costGoods} Güter</button>${disabled ? `<br><small>${reasons.join(', ')}</small>` : ''}</span></div>`;
+    };
+    el<HTMLDivElement>('panel-content').innerHTML = `
+      <h2>🛰 Orbit — ${planet?.name ?? 'Planet'}</h2>
+      <p>${PLANET_ZONE_MODIFIERS[kind].labelDe} · ${planet?.meanTempK ?? '?'} K · Gravitation ${planet?.gravity ?? '?'} g · Hydrologie ${planet?.hydrology ?? '?'}</p>
+      <div class="row">
+        <button id="btn-goto-system">← Sonnensystem</button>
+        <button id="btn-goto-world" class="primary" ${this.state.world ? '' : 'disabled'}>Zur Planetenoberfläche ↓</button>
+      </div>
+      <div class="box">
+        <h3>Orbitalinfrastruktur</h3>
+        ${capital
+          ? `<p>Hauptstadt-Kolonie: ${Math.floor(capital.ore)} Erz · ${Math.floor(capital.goods)} Güter (Bau zahlt die Hauptstadt).</p>`
+          : '<p>⚠ Keine Hauptstadt vorhanden — erst auf der Oberfläche landen und ein Koloniezentrum fertigstellen.</p>'}
+        ${structures.length
+          ? structures.map((s) => `<div class="legend"><span class="sw" style="background:${s.type === 'SOLAR_ARRAY' ? '#60a5fa' : s.type === 'ORBITAL_STATION' ? '#facc15' : '#cbd5e1'}"></span><span>${ORBITAL_DEFS[s.type].labelDe} (Slot ${s.slot + 1})</span><span class="n"><button data-orbital-select="${s.id}">Anzeigen</button></span></div>`).join('')
+          : '<p>Noch keine Orbitalstrukturen.</p>'}
+        ${selected ? `<div class="box"><b>${ORBITAL_DEFS[selected.type].labelDe}</b><br><small>${ORBITAL_DEFS[selected.type].description}</small><br><button data-orbital-remove="${selected.id}">Abriss (50 % Rückerstattung an Hauptstadt)</button></div>` : ''}
+      </div>
+      ${(() => {
+        const idx = this.selectedColonyOrbitIndex;
+        if (idx === null || idx < 0 || idx >= this.state.colonies.length) return '';
+        const rec = this.state.colonies[idx];
+        const cc = rec.colony;
+        const fs = foodSupplyInfo(cc, rec.local);
+        const isCap = cc.buildings.some((b) => b.type === 'COLONY_CENTER');
+        return `<div class="box" style="border-color:var(--accent)">
+          <h3>🏙 ${escapeHtml(colonyDisplayName(cc, idx))} ${isCap ? '★ Hauptstadt' : '(Außenposten)'}</h3>
+          <div class="kv">
+            <span class="k">Standort</span><span class="v">Tile (${rec.local.parentTileX}, ${rec.local.parentTileY})</span>
+            <span class="k">Bevölkerung</span><span class="v">${cc.population} · Wohnraum ${housingCapacity(cc)}</span>
+            <span class="k">Zufriedenheit</span><span class="v">${fs.satisfaction} %</span>
+            <span class="k">Nahrung</span><span class="v">${Math.floor(fs.stock)} Vorrat · Bilanz ${fs.balance > 0 ? '+' : ''}${Math.round(fs.balance * 10) / 10}/Tag</span>
+            <span class="k">Gebäude</span><span class="v">${cc.buildings.length}</span>
+          </div>
+          <div class="row">
+            <button data-orbit-open-buildplace="${idx}">🏗 Bauplatzansicht öffnen</button>
+            <button data-orbit-open-management="${idx}">🏛 Kolonieverwaltung</button>
+          </div>
+        </div>`;
+      })()}
+      <div class="box">
+        <h3>Bauen</h3>
+        ${(Object.keys(ORBITAL_DEFS) as OrbitalBuildingType[]).map(buildBtn).join('')}
+        <p><small>Orbitalstationen liefern +1 Gut/Tag an die Hauptstadt, Orbitalsolarparks +6 Energie/Tag. Die Orbit-Verwaltung bleibt von der Oberflächenkolonie getrennt.</small></p>
+      </div>`;
+    document.getElementById('btn-goto-system')?.addEventListener('click', () => {
+      this.view = 'system';
+      // Zurück ins Sonnensystem — fokussiert auf den Planeten (wie beim
+      // Herauszoomen per Mausrad), statt auf die Gesamtansicht zu springen.
+      const pid = this.selectedPlanetId;
+      if (pid !== null && this.system3d) this.system3d.focusPlanet(pid);
+      else this.system3d?.resetView();
+      this.system3dFlyPlanetId = null;
+      this.refresh();
+    });
+    document.getElementById('btn-goto-world')?.addEventListener('click', () => { this.view = 'world'; this.refresh(); });
+    document.querySelectorAll<HTMLButtonElement>('[data-orbital-select]').forEach((btn) =>
+      btn.addEventListener('click', () => { this.selectedOrbitalId = Number(btn.dataset.orbitalSelect); this.selectedColonyOrbitIndex = null; this.draw(); this.renderOrbitPanel(); }));
+    document.querySelectorAll<HTMLButtonElement>('[data-orbit-open-buildplace]').forEach((btn) =>
+      btn.addEventListener('click', () => this.openBuildPlace(Number(btn.dataset.orbitOpenBuildplace))));
+    document.querySelectorAll<HTMLButtonElement>('[data-orbit-open-management]').forEach((btn) =>
+      btn.addEventListener('click', () => this.selectColony(Number(btn.dataset.orbitOpenManagement))));
+    document.querySelectorAll<HTMLButtonElement>('[data-build-orbital]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const type = btn.dataset.buildOrbital as OrbitalBuildingType;
+        const res = buildOrbitalStructure(this.state, pid, type);
+        this.setStatus(res.ok ? `${ORBITAL_DEFS[type].labelDe} im Orbit errichtet.` : `Orbit-Bau nicht möglich: ${res.error}`);
+        this.refresh();
+      }));
+    document.querySelectorAll<HTMLButtonElement>('[data-orbital-remove]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        if (removeOrbitalStructure(this.state, pid, Number(btn.dataset.orbitalRemove))) {
+          this.selectedOrbitalId = null;
+          this.setStatus('Orbitalstruktur abgerissen (50 % erstattet).');
+        }
+        this.refresh();
+      }));
   }
 
   private updateNav(): void {
     document.querySelectorAll<HTMLButtonElement>('#viewnav .navbtn').forEach((btn) => {
       const v = btn.dataset.view as ViewName;
-      btn.disabled = (v === 'world' && !this.state.world) || (v === 'colony' && !this.state.colonies.length);
+      // Orbitansicht ist ab einem markierten Planeten offen (nicht erst nach
+      // dem Betreten der Welt) — neben dem Seamless-Zoom direkt schaltbar.
+      // Planetenoberfläche (world) braucht weiterhin die generierte Welt.
+      const hasSelected = this.selectedPlanetId !== null
+        && this.state.system.planets.some((p) => p.id === this.selectedPlanetId);
+      btn.disabled = (v === 'world' && !this.state.world)
+        || (v === 'orbit' && !hasSelected)
+        || (v === 'colony' && !this.state.colonies.length);
       btn.classList.toggle('active', v === this.view);
     });
     el<HTMLDivElement>('resources').classList.toggle('hidden', !this.state.colony);
     // Baumenu links nur in der Kolonieansicht; Kolonie-Pulldown oben bei ≥2 Kolonien.
-    el<HTMLElement>('leftpanel').classList.toggle('hidden', this.view !== 'colony');
-    const sel = el<HTMLSelectElement>('colony-select');
-    const n = this.state.colonies.length;
-    sel.classList.toggle('hidden', n < 2);
-    if (n >= 2) {
-      const want = String(this.state.activeColonyIndex ?? 0);
-      if (sel.options.length !== n || sel.value !== want) {
-        sel.innerHTML = this.state.colonies.map((rec, i) =>
-          `<option value="${i}" ${i === (this.state.activeColonyIndex ?? 0) ? 'selected' : ''}>Kolonie ${i + 1} (${rec.local.parentTileX}, ${rec.local.parentTileY})</option>`).join('');
-      }
-    }
+    el<HTMLElement>('leftpanel').classList.toggle('hidden', this.view !== 'colony' && this.view !== 'world');
+    document.getElementById('main')?.classList.toggle('colony-layout', this.view === 'colony');
+    document.getElementById('top-speed')?.classList.toggle('hidden', !this.state.colony);
+    document.querySelectorAll<HTMLButtonElement>('[data-top-speed]').forEach((btn) =>
+      btn.classList.toggle('active', Number(btn.dataset.topSpeed) === this.speedLevel));
+    document.getElementById('map-controls')?.classList.toggle('hidden', this.view !== 'colony');
   }
 
   /** Handels-Vorschau (Klon-Trick): Tages-Deltas für Erz/Güter der aktiven Kolonie. */
-  private tradePreview(activeIdx: number, tickDay: number): { ore: number; goods: number } {
+  private tradePreview(activeIdx: number, tickDay: number): { ore: number; goods: number; food: number } {
     const records = this.state.colonies;
-    if (records.length < 2) return { ore: 0, goods: 0 };
+    if (records.length < 2) return { ore: 0, goods: 0, food: 0 };
     const clones = records.map((r) => ({ ...r.colony, buildings: [...r.colony.buildings], roads: [...(r.colony.roads ?? [])] }));
     clones.forEach((cl) => { cl.planetNetwork = { ...(cl.planetNetwork ?? { connectedColonies: 0, seed: 0 }) }; });
     // Netz-Status frisch setzen (wie refreshPlanetNetwork, aber auf Klonen)
@@ -733,6 +2175,7 @@ class App {
     return {
       ore: res.perColonyOre.get(activeIdx) ?? 0,
       goods: res.perColonyGoods.get(activeIdx) ?? 0,
+      food: res.perColonyFood.get(activeIdx) ?? 0,
     };
   }
 
@@ -755,11 +2198,20 @@ class App {
     el('res-energycap').textContent = String(e.produced);
     el('res-pop').textContent = String(c.population);
     el('res-housing').textContent = String(housingCapacity(c));
+    const freeEl = document.getElementById('res-free');
+    if (freeEl) freeEl.textContent = String(staffingSummary(c).free);
     el('res-tick').textContent = String(c.tick);
+    const notifBtn = document.getElementById('btn-top-notifications');
+    if (notifBtn) {
+      const now = this.notificationsNow();
+      const unread = now.filter((n) => !this.readNotificationIds.has(n.id));
+      notifBtn.textContent = `⚠️ Meldungen (${unread.length})`;
+      notifBtn.classList.toggle('primary', unread.some((n) => n.severity === 'error'));
+    }
     // Tagesbilanzen (nächster Tick) inkl. Handels-Vorschau anzeigen: 97+4 / 97-2
     const activeIdx = this.state.activeColonyIndex ?? 0;
     const trade = this.tradePreview(activeIdx, c.tick + 1);
-    const bal = dailyBalance(c, this.state.local, trade.ore, trade.goods);
+    const bal = dailyBalance(c, this.state.local, trade.ore, trade.goods, trade.food);
     this.fmtDelta('res-ore-d', bal.ore);
     this.fmtDelta('res-goods-d', bal.goods);
     this.fmtDelta('res-food-d', bal.food);
@@ -772,7 +2224,8 @@ class App {
 
   private renderPanel(): void {
     if (this.view === 'system') this.renderSystemPanel();
-    else if (this.view === 'world') this.renderWorldPanel();
+    else if (this.view === 'orbit') this.renderOrbitPanel();
+    else if (this.view === 'world') { this.renderWorldPanel(); this.renderLeftParcelPanel(); }
     else this.renderColonyPanel();
   }
 
@@ -789,11 +2242,21 @@ class App {
       </div>
       <h3>Neues System</h3>
       <div class="row"><input id="seed-input" type="text" value="${this.state.systemSeed}" /><button id="btn-new-system">Erzeugen</button></div>
-      <p>Seed eingeben und ein deterministisches System erzeugen. Planeten auf der Karte anklicken.</p>`;
+      <p>Seed eingeben und ein deterministisches System erzeugen. Planeten anklicken (Ansicht fokussiert), dann mit dem Mausrad heranzoomen — herauszoomen führt zurück ins Sonnensystem.<br>Test-Seed <b>ALLE-TYPEN</b> erzeugt alle sechs Planetentypen.</p>
+      <h3>Darstellung</h3>
+      <label style="display:block;margin:4px 0"><input id="chk-system-labels" type="checkbox" ${this.systemShowLabels ? 'checked' : ''} /> Labels anzeigen</label>
+      <label style="display:block;margin:4px 0"><input id="chk-system-orbits" type="checkbox" ${this.systemShowOrbits ? 'checked' : ''} /> Bahnen anzeigen</label>
+      <label style="display:block;margin:4px 0"><input id="chk-system-enlarged" type="checkbox" ${this.systemEnlargedPlanets ? 'checked' : ''} /> Planeten vergrößert anzeigen</label>
+      <h3>Körper auswählen</h3>
+      <div class="row"><select id="planet-select">
+        <option value="">Bitte auswählen</option>
+        ${sys.planets.map((p) => `<option value="${p.id}" ${p.id === this.selectedPlanetId ? 'selected' : ''}>${p.name} (${!p.landable ? 'Gasriese' : PLANET_ZONE_MODIFIERS[classifyPlanetKind(p)].labelDe})</option>`).join('')}
+      </select></div>`;
     if (planet) {
       const hab = habitabilityScore(planet);
+      const typeLabel = !planet.landable ? 'Gasriese' : PLANET_ZONE_MODIFIERS[classifyPlanetKind(planet)].labelDe;
       html += `
-      <h3>${planet.name} ${planet.landable ? '' : '(Gasriese / nicht landbar)'}</h3>
+      <h3>${planet.name} <small style="color:#ffb454">${typeLabel}</small> ${planet.landable ? '' : '(nicht landbar)'}</h3>
       <div class="kv">
         <span class="k">Umlaufbahn</span><span class="v">${planet.orbitAU} AE</span>
         <span class="k">Radius</span><span class="v">${planet.radiusKm.toLocaleString('de-DE')} km</span>
@@ -806,6 +2269,9 @@ class App {
       </div>
       <p>Bewohnbarkeit</p>
       <div class="meter"><div style="width:${hab}%"></div></div>
+      <div class="row" style="margin-top:12px">
+        <button id="btn-fly-orbit" class="primary">🛰 Ansicht auf Planet fokussieren (dann Mausrad-Zoom)</button>
+      </div>
       <div class="row" style="margin-top:12px">
         <button id="btn-enter-planet" class="primary" ${planet.landable ? '' : 'disabled'}>Planet betreten — Welt generieren</button>
       </div>
@@ -827,6 +2293,64 @@ class App {
     });
     const enterBtn = document.getElementById('btn-enter-planet');
     if (enterBtn) enterBtn.addEventListener('click', () => void this.enterSelectedPlanet());
+    const flyBtn = document.getElementById('btn-fly-orbit');
+    if (flyBtn) flyBtn.addEventListener('click', () => {
+      const p = sys.planets.find((x) => x.id === this.selectedPlanetId);
+      if (!p) return;
+      this.flyToOrbit(p.id);
+    });
+    const labelsChk = el<HTMLInputElement>('chk-system-labels');
+    labelsChk?.addEventListener('change', () => {
+      this.systemShowLabels = labelsChk.checked;
+      this.system3d?.setDisplayOptions({ showLabels: this.systemShowLabels });
+      this.draw();
+    });
+    const orbitsChk = el<HTMLInputElement>('chk-system-orbits');
+    orbitsChk?.addEventListener('change', () => {
+      this.systemShowOrbits = orbitsChk.checked;
+      this.system3d?.setDisplayOptions({ showOrbits: this.systemShowOrbits });
+      this.draw();
+    });
+    const enlargedChk = el<HTMLInputElement>('chk-system-enlarged');
+    enlargedChk?.addEventListener('change', () => {
+      this.systemEnlargedPlanets = enlargedChk.checked;
+      this.system3d?.setDisplayOptions({ enlargedPlanets: this.systemEnlargedPlanets });
+      this.draw();
+    });
+    const planetSelect = el<HTMLSelectElement>('planet-select');
+    planetSelect?.addEventListener('change', () => {
+      const id = planetSelect.value === '' ? null : Number(planetSelect.value);
+      this.selectedPlanetId = id;
+      this.state.selectedPlanetId = id;
+      if (id !== null) this.system3d?.focusPlanet(id);
+      else this.system3d?.clearFocus();
+      this.refresh();
+    });
+  }
+
+  /**
+   * „Zum Orbit fliegen“-Button: fokussiert die Ansicht auf den Planeten
+   * (ohne automatischen Zoom). Der eigentliche Zoom ans Orbit läuft danach
+   * per Mausrad und übergibt nahtlos an die Orbitalansicht (`onArrive`).
+   * 2D-Fallback (oder 3D nicht initialisiert): direkt in die Orbitalansicht.
+   */
+  private flyToOrbit(planetId: number): void {
+    this.selectedPlanetId = planetId;
+    this.state.selectedPlanetId = planetId;
+    this.system3dFlyPlanetId = planetId;
+    if (!this.system3d || !this.system3dVisible) {
+      this.selectedOrbitalId = null;
+      this.selectedColonyOrbitIndex = null;
+      this.view = 'orbit';
+      this.refresh();
+      return;
+    }
+    if (this.system3d.focusPlanet(planetId)) {
+      this.setStatus(`Ansicht auf ${this.state.system.planets.find((p) => p.id === planetId)?.name ?? 'Planet'} fokussiert — Mausrad zum Heranzoomen.`);
+    } else {
+      this.view = 'orbit';
+      this.refresh();
+    }
   }
 
   private tileInfoHtml(idx: number): string {
@@ -856,6 +2380,44 @@ class App {
       <p style="text-align:right"><b>${suit} / 100</b></p>`;
   }
 
+  /** Linkes Panel der Planetenoberfläche (GUI-Vorlage): Planet/Region, Geologie und die Parzelle unter Mauszeiger/Auswahl. */
+  private renderLeftParcelPanel(): void {
+    const host = document.getElementById('leftpanel-content');
+    if (!host || !this.world || this.view !== 'world') return;
+    const w = this.world;
+    const planet = this.state.system.planets[this.state.selectedPlanetId ?? 0];
+    const kind = this.currentPlanetKind();
+    const mods = PLANET_ZONE_MODIFIERS[kind];
+    const idx = this.hoverTile ?? this.selectedTile;
+    const g = idx !== null ? w.geology[idx] : null;
+    const tempLabel = planet && planet.meanTempK >= 320 ? 'Heiß' : planet && planet.meanTempK >= 275 ? 'Gemäßigt' : 'Kalt';
+    host.innerHTML = `
+      <div class="parcel-box">
+        <h3>${planet?.name ?? 'Planet'}</h3>
+        <p style="color:#ffb454;margin:2px 0">${mods.labelDe}</p>
+        <div class="kv">
+          <span class="k">Temperatur</span><span class="v">${tempLabel} (${planet?.meanTempK ?? '?'} K)</span>
+          <span class="k">Atmosphäre</span><span class="v">${planet?.atmosphere ?? '—'}</span>
+          <span class="k">Hydrologie</span><span class="v">${planet?.hydrology ?? '—'} / 100</span>
+          <span class="k">Tektonik</span><span class="v">${planet?.tectonicActivity ?? '—'} / 100</span>
+          <span class="k">Gravitation</span><span class="v">${planet?.gravity ?? '—'} g</span>
+          <span class="k">Subregion</span><span class="v">${idx !== null ? `#${w.subregions[idx]}` : '—'}</span>
+        </div>
+      </div>
+      ${g && idx !== null ? `
+      <div class="parcel-geo">
+        <div class="pg-rock">${g.rockName}</div>
+        <div class="pg-class">${g.rockClass}</div>
+        ${g.aquifer ? '<div class="pg-aquifer">Aquifer</div>' : ''}
+        <div>Erzreichtum <b>${g.oreRichness} / 100</b>${g.oreRichness >= 40 ? ' · abbaufähig (≥ 40)' : ''}</div>
+        ${g.flux ? '<div class="pg-flux">Flux stone layer</div>' : ''}
+      </div>
+      <div class="parcel-tile">
+        <h3>${this.hoverTile !== null && this.hoverTile !== this.selectedTile ? 'PARZELLE UNTERM MAUSZEIGER' : 'GEWÄHLTES TILE'}</h3>
+        ${this.tileInfoHtml(idx)}
+      </div>` : '<p>Bewege den Mauszeiger über die Karte, um Beschaffenheit und Ressourcen der Parzelle zu sehen.</p>'}`;
+  }
+
   private renderWorldPanel(): void {
     if (!this.world) return;
     const w = this.world;
@@ -870,15 +2432,31 @@ class App {
         const pcs = this.planetColonies();
         if (!pcs.length) return '';
         const routes = planetRoutes(pcs, w.fields.width, w.fields.height);
-        const lines = pcs.map((c) => `<div class="legend"><span class="sw" style="background:#22d3ee"></span>Kolonie ${c.index + 1}${c.isCapital ? ' ★ Hauptstadt' : ' (Außenposten)'} · Tile (${c.tileX}, ${c.tileY}) · ${c.gate ? `Tor ${c.gate.count} Zellen · Routen: ${c.routePartners.length}` : 'kein Tor'} <button data-open-colony="${c.index}">Öffnen</button></div>`).join('');
+        const lines = pcs.map((c) => `<div class="colony-entry"><div class="colony-entry-text"><span class="sw" style="background:#22d3ee"></span><span><b>${escapeHtml(c.name)}</b>${c.isCapital ? ' ★ Hauptstadt' : ' (Außenposten)'} · Tile (${c.tileX}, ${c.tileY}) · ${c.gate ? `Tor ${c.gate.count} Zellen · Routen: ${c.routePartners.length}` : 'kein Tor'}</span></div><div class="colony-entry-btns"><button data-open-colony="${c.index}">🏛 Verwalten</button><button data-open-buildplace="${c.index}">🏗 Bauplatz</button></div></div>`).join('');
         return `<h3>Kolonien & Planetennetz</h3>${lines}${routes.length ? `<p>${routes.length} Handelsroute(n) aktiv — Tor-Kolonien tauschen Erz/Güter im Versorgungsnetz (Tag-Tick).</p>` : '<p>Keine Routen: Straße einer Kolonie bis an den lokalen Kartenrand bauen (Tor), dann mit weiteren Tor-Kolonien verbinden.</p>'}`;
       })()}
-      <label><input id="chk-suit" type="checkbox" ${this.showSuitability ? 'checked' : ''} /> Eignungs-Overlay</label>
-      <div class="row"><button id="btn-zoom-out">Zoom −</button><button id="btn-zoom-in">Zoom +</button><button id="btn-zoom-reset">Ansicht zurücksetzen</button></div>
-      <p>Mausrad oder Strg+Mausrad = Zoom, Ziehen = Schwenken, Doppelklick = zurücksetzen.</p>
-      <h3>Gewähltes Tile</h3>
-      <div id="tile-info">${this.selectedTile !== null ? this.tileInfoHtml(this.selectedTile) : '<p>Noch kein Tile gewählt.</p>'}</div>
-      <div class="row"><button id="btn-land" class="primary" ${canLand ? '' : 'disabled'}>${this.selectedTile !== null && this.state.colonies.some((c) => c.tileIndex === this.selectedTile) ? 'Kolonie öffnen' : 'Hier landen und Kolonie gründen'}</button></div>
+      <div class="box">
+        <h3>Filter</h3>
+        <label><input id="chk-suit" type="checkbox" ${this.showSuitability ? 'checked' : ''} /> Eignungs-Overlay</label><br>
+        <label><input id="chk-influence" type="checkbox" ${this.showInfluence ? 'checked' : ''} /> Einflussgebiete (3×3)</label><br>
+        <label><input id="chk-colonies" type="checkbox" ${this.showColonies ? 'checked' : ''} /> Kolonien &amp; Hauptstadtmarker</label><br>
+        <label><input id="chk-routes" type="checkbox" ${this.showRoutes ? 'checked' : ''} /> Handelsrouten</label><br>
+        <label>Hydrologie:
+          <select id="sel-hydro" ${w.hydrology ? '' : 'disabled titled="Bei geladenen Alt-Spielständen nicht verfügbar"'}>
+            <option value="off" ${this.hydrologyOverlay === 'off' ? 'selected' : ''}>aus</option>
+            <option value="accumulation" ${this.hydrologyOverlay === 'accumulation' ? 'selected' : ''}>Flow Accumulation</option>
+            <option value="network" ${this.hydrologyOverlay === 'network' ? 'selected' : ''}>Flussnetz (Strahler)</option>
+            <option value="flow" ${this.hydrologyOverlay === 'flow' ? 'selected' : ''}>Fließrichtung</option>
+          </select>
+        </label>
+      </div>
+      <div class="box">
+        <h3>Zoom</h3>
+        <div class="row"><button id="btn-goto-orbit">🛰 Orbit-Ansicht</button></div>
+        <div class="row"><button id="btn-zoom-out">Zoom −</button><span id="zoom-level" style="align-self:center">×${this.worldView.getZoom().toFixed(1)}</span><button id="btn-zoom-in">Zoom +</button><button id="btn-zoom-reset">Ansicht zurücksetzen</button></div>
+        <p>Mausrad oder Strg+Mausrad = Zoom, Ziehen = Schwenken, Doppelklick = zurücksetzen. Parzellen-Details stehen links.</p>
+      </div>
+      <div class="row"><button id="btn-land" class="primary" ${canLand ? '' : 'disabled'}>${this.selectedTile !== null && this.state.colonies.some((c) => c.tileIndex === this.selectedTile) ? '🏛 Kolonie verwalten' : 'Hier landen und Kolonie gründen'}</button></div>
       <h3>Weltfakten</h3>
       <div class="kv">
         <span class="k">Größe</span><span class="v">${w.fields.width}×${w.fields.height}</span>
@@ -888,6 +2466,31 @@ class App {
         <span class="k">Subregionen</span><span class="v">${w.stats.subregionCount} (Cap ${w.params.subregionMax})</span>
         <span class="k">Preset</span><span class="v">${w.params.title}</span>
       </div>
+      ${(() => {
+        const pl = this.state.system.planets[this.state.selectedPlanetId ?? 0];
+        if (!pl) return '';
+        const kd = this.currentPlanetKind();
+        const md = PLANET_ZONE_MODIFIERS[kd];
+        const modBits: string[] = [];
+        (Object.entries(md.demand) as Array<[string, number]>).forEach(([z, v]) => {
+          if (v !== 0) modBits.push(`${z === 'RESIDENTIAL' ? 'Wohnen' : z === 'COMMERCIAL' ? 'Gewerbe' : 'Industrie'} ${v > 0 ? '+' : ''}${v}`);
+        });
+        (Object.entries(md.costFactor) as Array<[string, number]>).forEach(([z, v]) => {
+          if (v !== 1) modBits.push(`Kosten ${z === 'RESIDENTIAL' ? 'Wohnen' : z === 'COMMERCIAL' ? 'Gewerbe' : 'Industrie'} ×${v}`);
+        });
+        if (md.supplyPenalty > 0) modBits.push(`Versorgung −${md.supplyPenalty} (harte Bedingungen)`);
+        return `<h3>Planet</h3>
+        <div class="kv">
+          <span class="k">Typ</span><span class="v">${md.labelDe}</span>
+          <span class="k">Temperatur</span><span class="v">${pl.meanTempK} K</span>
+          <span class="k">Gravitation</span><span class="v">${pl.gravity} g</span>
+          <span class="k">Atmosphäre</span><span class="v">${pl.atmosphere} (${pl.pressureBar} bar)</span>
+          <span class="k">Hydrologie / Tektonik</span><span class="v">${pl.hydrology} / ${pl.tectonicActivity}</span>
+          <span class="k">Bewohnbarkeit</span><span class="v">${habitabilityScore(pl)} / 100</span>
+          <span class="k">Monde</span><span class="v">${pl.moons.length}</span>
+        </div>
+        ${modBits.length ? `<p><small>Zonen-Modifikatoren: ${modBits.join(' · ')}</small></p>` : ''}`;
+      })()}
       <h3>Biome</h3>
       ${legend}
       <div class="row"><button id="btn-copy-params">DF-Parameter kopieren</button></div>`;
@@ -895,10 +2498,24 @@ class App {
       this.showSuitability = (ev.target as HTMLInputElement).checked;
       this.draw();
     });
+    const bindFilter = (id: string, apply: (v: boolean) => void) =>
+      document.getElementById(id)?.addEventListener('change', (ev) => { apply((ev.target as HTMLInputElement).checked); this.draw(); });
+    bindFilter('chk-influence', (v) => { this.showInfluence = v; });
+    bindFilter('chk-colonies', (v) => { this.showColonies = v; });
+    bindFilter('chk-routes', (v) => { this.showRoutes = v; });
+    const hydroSel = document.getElementById('sel-hydro') as HTMLSelectElement | null;
+    hydroSel?.addEventListener('change', (ev) => {
+      this.hydrologyOverlay = (ev.target as HTMLSelectElement).value as HydrologyOverlay;
+      this.draw();
+    });
     this.bindZoomButtons();
     document.querySelectorAll<HTMLButtonElement>('[data-open-colony]').forEach((btn) => {
       btn.addEventListener('click', () => this.selectColony(Number(btn.dataset.openColony)));
     });
+    document.querySelectorAll<HTMLButtonElement>('[data-open-buildplace]').forEach((btn) => {
+      btn.addEventListener('click', () => this.openBuildPlace(Number(btn.dataset.openBuildplace)));
+    });
+    document.getElementById('btn-goto-orbit')?.addEventListener('click', () => { this.view = 'orbit'; this.refresh(); });
     const landBtn = document.getElementById('btn-land');
     if (landBtn) landBtn.addEventListener('click', () => this.landSelected());
     el<HTMLButtonElement>('btn-copy-params').addEventListener('click', () => {
@@ -912,6 +2529,7 @@ class App {
     const host = document.getElementById('tile-info');
     const target = this.view === 'world' ? this.hoverTile : null;
     if (host && target !== null && this.world) host.innerHTML = this.tileInfoHtml(target);
+    if (this.view === 'world') this.renderLeftParcelPanel();
     const cellHost = document.getElementById('cell-info');
     if (cellHost && this.view === 'colony' && this.state.local && this.hoverCell) {
       const t = this.state.local.tiles[this.hoverCell.y * this.state.local.width + this.hoverCell.x];
@@ -950,16 +2568,16 @@ class App {
     const hovered = this.hoverCell ? buildingAtCell(c, this.hoverCell.x, this.hoverCell.y) : undefined;
     if (hovered && hovered.type === 'LOGISTICS_HUB') {
       const r = routingOf(c);
-      const chk = (id: 'exportOre' | 'exportGoods' | 'importOre' | 'importGoods', label: string) =>
+      const chk = (id: 'exportOre' | 'exportGoods' | 'exportFood' | 'importOre' | 'importGoods' | 'importFood', label: string) =>
         `<label><input id="route-${id}" type="checkbox" ${r[id] ? 'checked' : ''} /> ${label}</label>`;
       host.innerHTML = `
-        <p><b>Logistikzentrum</b> (${hovered.x}, ${hovered.y}) — ${isStaffed(c, hovered.id) ? 'besetzt: Richtlinien aktiv, Versandkapazität verdoppelt (8 Erz / 6 Güter je Route).' : '⚠ unbesetzt (braucht 2 Personal): Standard-Richtlinien in Basis-Kapazität.'}</p>
+        <p><b>Logistikzentrum</b> (${hovered.x}, ${hovered.y}) — ${isStaffed(c, hovered.id) ? 'besetzt: Richtlinien aktiv, Versandkapazität verdoppelt (8 Erz / 6 Güter / 8 Nahrung je Route).' : '⚠ unbesetzt (braucht 1 Personal): Standard-Richtlinien in Basis-Kapazität.'}</p>
         <div class="kv">
-          <span class="k">Export</span><span class="v">${chk('exportOre', 'Erz')} ${chk('exportGoods', 'Güter')}</span>
-          <span class="k">Import</span><span class="v">${chk('importOre', 'Erz')} ${chk('importGoods', 'Güter')}</span>
+          <span class="k">Export</span><span class="v">${chk('exportOre', 'Erz')} ${chk('exportGoods', 'Güter')} ${chk('exportFood', 'Nahrung')}</span>
+          <span class="k">Import</span><span class="v">${chk('importOre', 'Erz')} ${chk('importGoods', 'Güter')} ${chk('importFood', 'Nahrung')}</span>
         </div>
         <p>Bestimmt, welche Waren/Ressourcen diese Kolonie über die Tor-Routen mit anderen Kolonien austauscht.</p>`;
-      for (const id of ['exportOre', 'exportGoods', 'importOre', 'importGoods'] as const) {
+      for (const id of ['exportOre', 'exportGoods', 'exportFood', 'importOre', 'importGoods', 'importFood'] as const) {
         const box = document.getElementById(`route-${id}`) as HTMLInputElement | null;
         box?.addEventListener('change', () => { routingOf(c)[id] = box.checked; });
       }
@@ -992,105 +2610,78 @@ class App {
     const waterText = [
       lp.hasRiver && 'Fluss', lp.hasLake && 'See', lp.hasOcean && 'Ozean',
     ].filter(Boolean).join(', ') || '—';
+    const notifs = this.notificationsNow();
+    const zd = this.state.local ? computeZoneDemand(c, this.state.local, this.currentPlanetKind()) : null;
+    const demandRow = (label: string, v: number) => `
+      <div class="legend"><span class="sw" style="background:${label.includes('Wohn') ? '#4ade80' : label.includes('Gewerbe') ? '#60a5fa' : '#facc15'}"></span><span>${label}</span><span class="n">${v > 0 ? `+${v}` : v}</span></div>
+      <div class="meter" style="margin:2px 0 8px"><div style="width:${Math.round(((v + 100) / 200) * 100)}%"></div></div>`;
+    const notifErr = notifs.filter((n) => n.severity === 'error').length;
     const tools: Array<{ id: Tool; label: string; sub: string }> = [
-      ...(['COLONY_CENTER', 'MINE', 'FACTORY', 'POWER_PLANT', 'STORAGE', 'HABITAT', 'HYDROPONICS', 'LOGISTICS_HUB'] as BuildingType[]).map((t) => ({
+      ...(['COLONY_CENTER', 'OUTPOST', 'MINE', 'POWER_PLANT', 'STORAGE', 'HYDROPONICS', 'LOGISTICS_HUB'] as BuildingType[]).map((t) => ({
         id: t as Tool,
         label: BUILDING_DEFS[t].labelDe,
         sub: `${BUILDING_DEFS[t].costOre} Erz · ${BUILDING_DEFS[t].costGoods} Güter · ${BUILDING_DEFS[t].footprintW}×${BUILDING_DEFS[t].footprintH}`,
       })),
+      ...(() => {
+        const pf = PLANET_FOOD_BUILDING[this.currentPlanetKind()];
+        return pf ? [{
+          id: pf as Tool,
+          label: `${BUILDING_DEFS[pf].labelDe} (${PLANET_ZONE_MODIFIERS[this.currentPlanetKind()].labelDe})`,
+          sub: `${BUILDING_DEFS[pf].costOre} Erz · ${BUILDING_DEFS[pf].costGoods} Güter · ${BUILDING_DEFS[pf].foodProduce ?? 0} Nahrung/Tag`,
+        }] : [];
+      })(),
+      { id: 'INFO', label: '🔍 Info', sub: 'Gebäude anklicken: Statusfenster' },
       { id: 'ROAD', label: 'Straße', sub: `${ROAD_COST_ORE} Erz/Zelle · verbindet Gebäude` },
       { id: 'ROUTE', label: 'Logistikroute', sub: 'Quelle → Ziel klicken (nur Straßen)' },
-      { id: 'DEMOLISH', label: 'Abriss', sub: 'Gebäude/Straßen entfernen' },
+      { id: 'DEMOLISH', label: 'Abriss', sub: 'Gebäude/Straßen/Zonen entfernen' },
+      { id: 'ZONE_RESIDENTIAL', label: '🏠 Wohnzone', sub: 'Ziehen: Wohngebiet ausweisen (auto. Bebauung)' },
+      { id: 'ZONE_COMMERCIAL', label: '🏪 Gewerbezone', sub: 'Ziehen: Gewerbegebiet ausweisen' },
+      { id: 'ZONE_INDUSTRIAL', label: '🏭 Industriezone', sub: 'Ziehen: Industriegebiet ausweisen' },
+      { id: 'ZONE_CLEAR', label: '🧹 Zone aufheben', sub: 'Ziehen: Zonen wieder freigeben' },
     ];
     const colonySwitch = this.state.colonies.length > 1
       ? `<div class="row">${this.state.colonies.map((rec, i) => `<button data-switch-colony="${i}" class="${i === this.state.activeColonyIndex ? 'selected' : ''}">Kolonie ${i + 1} (${rec.local.parentTileX}, ${rec.local.parentTileY})</button>`).join('')}</div>`
       : '';
+    // Gründungsregel: ohne Gründungsgebäude ist nur das Pflicht-Erstgebäude
+    // aktiv (Koloniezentrum vor der Hauptstadt, sonst Außenposten).
+    const planetCapNow = planetHasColonyCenter(this.state.colonies);
+    const foundingReq = foundingRequiredFor(c, planetCapNow);
+    if (foundingReq && this.tool !== foundingReq && this.tool in BUILDING_DEFS) { this.tool = foundingReq; this.pendingRotation = 0; }
+    const toolDisabled = (id: Tool): boolean => (foundingReq
+      ? id !== foundingReq
+      : (id === 'COLONY_CENTER' && planetCapNow) || id === 'OUTPOST');
     // Linke Sidebar: Baumenu (alle Gebäudetypen) + Werkzeuge darunter.
-    const buildingTools = tools.filter((t) => t.id !== 'ROAD' && t.id !== 'ROUTE' && t.id !== 'DEMOLISH');
-    const werkzeuge = tools.filter((t) => t.id === 'ROAD' || t.id === 'ROUTE' || t.id === 'DEMOLISH');
-    const toolDesc = this.tool === 'DEMOLISH'
+    const buildingTools = tools.filter((t) => t.id !== 'ROAD' && t.id !== 'ROUTE' && t.id !== 'DEMOLISH' && t.id !== 'INFO' && !t.id.startsWith('ZONE_'));
+    const werkzeuge = tools.filter((t) => t.id === 'ROAD' || t.id === 'ROUTE' || t.id === 'DEMOLISH' || t.id === 'INFO' || t.id.startsWith('ZONE_'));
+    const toolDesc = this.tool.startsWith('ZONE_')
+      ? 'Ziehen zeichnet die Zone auf freie Landzellen (ohne Straße/Gebäude). Bebaut wird automatisch nach Nachfrage, Versorgung und Straßenanbindung — Wohnhäuser/Gewerbe/Fabriken entstehen über Zonen statt manuell.'
+      : this.tool === 'DEMOLISH'
       ? 'Klicke ein Gebäude oder eine Straße zum Abreißen.'
-      : this.tool === 'ROAD'
-        ? `Ziehen malt Straßen (${ROAD_COST_ORE} Erz/Zelle). Nur verbundene Gebäude tauschen Waren aus — ⚠ = nicht verbunden.`
+      : this.tool === 'INFO'
+        ? 'Klicke ein Gebäude, um Produktion, Bedürfnisse und Status im Fenster zu sehen. (Auch mit Bau-Werkzeug: Klick auf ein bestehendes Gebäude öffnet sein Statusfenster.)'
+        : this.tool === 'RAIL'
+        ? `Ziehen malt Schienen (${RAIL_COST_ORE} Erz/Zelle, Brücken bis 2 Felder über Fluss/Schlucht). Schienen zählen wie Straßen zur Verbindung.`
+        : this.tool === 'ROAD'
+        ? `Ziehen malt Straßen (${ROAD_COST_ORE} Erz/Zelle, Brücken bis 2 Felder über Fluss/Schlucht). Nur verbundene Gebäude tauschen Waren aus — ⚠ = nicht verbunden.`
         : this.tool === 'ROUTE'
           ? 'Manuelle Logistikroute: Quelle-Gebäude klicken, dann Ziel-Gebäude. Fahrzeuge fahren ausschließlich auf Straßen.'
           : BUILDING_DEFS[this.tool as BuildingType].description;
+    const toolLabelShort: Record<string, string> = {
+      INFO: '🔍 Info', ROAD: 'Straße', RAIL: 'Schiene', ROUTE: 'Logistikroute', DEMOLISH: 'Abriss',
+      ZONE_RESIDENTIAL: '🏠 Wohnzone', ZONE_COMMERCIAL: '🏪 Gewerbezone', ZONE_INDUSTRIAL: '🏭 Industriezone', ZONE_CLEAR: '🧹 Zone aufheben',
+    };
     el<HTMLDivElement>('leftpanel-content').innerHTML = `
-      <h2>Baumenu</h2>
-      <p>Alle Gebäudetypen — Kosten und Grundfläche je Typ.</p>
-      <div class="palette">
-        ${buildingTools.map((t) => `<button data-tool="${t.id}" class="${this.tool === t.id ? 'selected' : ''}">${t.label}<small>${t.sub}</small></button>`).join('')}
+      <div class="leftbar-btns">
+        <button id="lb-management" class="primary">🏛 Kolonieverwaltung öffnen</button>
+        <button id="lb-research">🔬 Forschung</button>
       </div>
-      <div class="box">
-        <h3>Werkzeuge</h3>
-        <div class="palette">
-          ${werkzeuge.map((t) => `<button data-tool="${t.id}" class="${this.tool === t.id ? 'selected' : ''}">${t.label}<small>${t.sub}</small></button>`).join('')}
-        </div>
-        <p id="tool-desc">${toolDesc}</p>
-        <label><input id="chk-resources" type="checkbox" ${this.showResourceOverlay ? 'checked' : ''} /> Ressourcen-Overlay (Baken um Erz ≥ 40)</label>
-      </div>`;
-    el<HTMLDivElement>('panel-content').innerHTML = `
-      <h2>Kolonie ${((this.state.activeColonyIndex ?? 0) + 1)} — Tag ${c.tick}</h2>
-      ${colonySwitch}
-      <p>${this.state.colonies.length} Kolonie(n) auf dieser Welt · Tag-Tick läuft über alle; Handel nur zwischen Tor-Kolonien.</p>
-      <div class="box">
-        <h3>Spielgeschwindigkeit</h3>
-        <div class="row speedrow">
-          <button data-speed="0" class="${this.speedLevel === 0 ? 'active' : ''}">Pause</button>
-          <button data-speed="1" class="${this.speedLevel === 1 ? 'active' : ''}">×1</button>
-          <button data-speed="2" class="${this.speedLevel === 2 ? 'active' : ''}">×2</button>
-          <button data-speed="3" class="${this.speedLevel === 3 ? 'active' : ''}">×3</button>
-          <button id="btn-tick" class="primary">▶ Nächster Tag</button>
-        </div>
-        <p id="colony-msg">${this.colonyMsg}</p>
-      </div>
-      <div class="box">
-        <h3>Karte — Zoom & Ebenen</h3>
-        <div class="row"><button id="btn-level-down">Ebene ↓</button><span id="level-readout">${levelLabel(this.colonyView.getLevel())}</span><button id="btn-level-up">Ebene ↑</button></div>
-        <div class="row"><button id="btn-zoom-out">Zoom −</button><button id="btn-zoom-in">Zoom +</button><button id="btn-zoom-reset">Ansicht zurücksetzen</button></div>
-        <p>Mausrad = Ebene blättern (−3…+5), Strg+Mausrad = Zoom, Ziehen oder Pfeiltasten = Schwenken, Doppelklick = zurücksetzen, ESC = Auswahl abbrechen. Bauen nur auf der Oberflächen-Ebene der Zelle.</p>
-      </div>
-      <div class="kv">
-        <span class="k">Erz / Güter</span><span class="v">${Math.floor(c.ore)} / ${Math.floor(c.goods)} (Lager ${storageCapText(c)})</span>
-        <span class="k">Nahrung</span><span class="v">${Math.floor(foodOf(c))} (Verbrauch ${c.population}/Tag)</span>
-        <span class="k">Energie (Verbrauch/Produktion)</span><span class="v">${e.used} / ${e.produced} (${e.net >= 0 ? '+' : ''}${e.net})</span>
-        <span class="k">Bevölkerung / Wohnraum</span><span class="v">${c.population} / ${housingCapacity(c)}</span>
-        <span class="k">Personal</span><span class="v">${(() => { const s = staffingSummary(c); return s.unstaffed.length ? `${s.assigned}/${s.required} · ⚠ ${s.unstaffed.length} unbesetzt` : `${s.assigned}/${s.required} · voll besetzt ✓`; })()}</span>
-        <span class="k">Gebäude</span><span class="v">${c.buildings.length}</span>
-        <span class="k">Straßen</span><span class="v">${(c.roads ?? []).length} Zellen · ${roadComponents(c).connected.size}/${c.buildings.length} verbunden</span>
-        ${(() => { const bal = dailyBalance(c, this.state.local!, 0, 0); const f = (n: number) => n > 0 ? `+${n}` : `${n}`; return `<span class="k">Tagesbilanz (ohne Handel)</span><span class="v">Erz ${f(bal.ore)} · Güter ${f(bal.goods)} · Nahrung ${f(bal.food)} · Energie ${f(bal.energy)}</span>`; })()}
-      </div>
-      <h3>Landschaft</h3>
-      <div class="kv">
-        <span class="k">Vom Landeplatz</span><span class="v">${lp.parentBiomeLabelDe} (Tile ${this.state.local.parentTileX}, ${this.state.local.parentTileY})</span>
-        <span class="k">Vorherrschend hier</span><span class="v">${lp.dominantBiomeLabelDe}</span>
-        <span class="k">Höhenbereich</span><span class="v">${lp.elevationMin}–${lp.elevationMax} (DF)</span>
-        <span class="k">Klima hier (Ø)</span><span class="v">Regen ${lp.meanRainfall} · Temp ${lp.meanTemperature}</span>
-        <span class="k">Gewässer</span><span class="v">${waterText}</span>
-        ${lp.volcanic ? '<span class="k">Geprägt</span><span class="v">vulkanisch (Basalt, Kristalle)</span>' : ''}
-      </div>
-      <p>Baum-, Fels- und Kristall-Deko folgt den Feldern dieses Landeplatzes (Regen/Temperatur/Höhe/Erz je Zelle).</p>
-      <div class="kv">
-        <span class="k">Tor-Anschluss</span><span class="v">${(() => { const g = this.state.local && this.state.colony ? gateAnchors(this.state.local, this.state.colony) : null; return g ? `${g.count} Rand-Zelle(n) — Route aktiv` : 'kein Tor: Straße an den Kartenrand führen'; })()}</span>
-      </div>
-      <p>Logistik/Routing steht im Kontext-Menü unten — Maus über ein Logistikzentrum bewegen.</p>
-      <h3>Ressourcen</h3>
-      <div class="kv">
-        <span class="k"><span style="color:#d97706">◆</span> Erz mäßig</span><span class="v">40–59 (abbaubar)</span>
-        <span class="k"><span style="color:#f59e0b">◆</span> Erz gut</span><span class="v">60–79</span>
-        <span class="k"><span style="color:#22d3ee">◆</span> Erz reich</span><span class="v">80+</span>
-      </div>
-      <div class="box">
-        <h3>Zelle</h3>
-        <p>Informationen zu Boden, Ressourcen und Gebäuden — beim Zeigen mit der Maus auf ein Feld.</p>
+      <div class="box" style="margin:0 12px 12px">
+        <h3>Auswahl &amp; Kontext</h3>
         <div id="cell-info"><p>Zeige auf eine Zelle der Karte.</p></div>
-      </div>
-      <div class="box">
-        <h3>Kontext</h3>
         <div id="context-info"><p>Zeige mit der Maus auf ein Gebäude — hier erscheinen kontextbezogene Optionen (z. B. Routing am Logistikzentrum).</p></div>
         <div id="routes-list">${(() => {
           const routes = manualRoutes(c);
-          if (!routes.length) return '<p>Keine manuellen Routen. Werkzeug „Logistikroute“: Quelle → Ziel klicken.</p>';
+          if (!routes.length) return '<p>Keine manuellen Routen. Werkzeug „Logistikroute“ (Bauleiste 🛣️): Quelle → Ziel klicken.</p>';
           const label = (id: number): string => {
             const b = c.buildings.find((bb) => bb.id === id);
             return b ? `${BUILDING_DEFS[b.type].labelDe} (${b.x},${b.y})` : `Gebäude #${id} (abgerissen)`;
@@ -1098,8 +2689,53 @@ class App {
           return `<h3 style="margin-top:8px">Logistikrouten (manuell)</h3>${routes.map((r) => `<div class="legend"><span class="sw" style="background:#38bdf8"></span>${label(r.fromId)} → ${label(r.toId)} <button data-remove-route="${r.id}">Entfernen</button></div>`).join('')}`;
         })()}</div>
       </div>
-      <h3>So funktioniert die Kolonie</h3>
-      <p>1) Kraftwerk bauen (Energie). 2) Mine auf Zelle mit Erz ≥ 40 (Rhombus-Marker / Zellinfo). 3) **Straßen ziehen**: Warenaustausch braucht Verbindungen — Mine fördert nur angebunden, Fabrik produziert nur mit erreichbarer Mine im selben Netz (plus Energieüberschuss), Bevölkerung wächst nur in angebundenen Wohnhäusern. Gebäude ohne Verbindung zeigen ⚠. Ziehen mit „Straße“ malt die Zellen (1 Erz/Zelle). 4) **Tor bauen**: Straße bis an den Kartenrand führen — dann tauschen Tor-Kolonien Erz/Güter im Versorgungsnetz. Weitere Kolonien per Landung an anderen Tiles gründen (bleiben erhalten). Start-Erz/-Güter: 120/60.</p>`;
+`;
+    document.getElementById('lb-management')?.addEventListener('click', () => {
+      this.view = 'world';
+      this.managementOpen = true;
+      this.selectedBuildingId = null;
+      this.notificationsOpen = false;
+      this.refresh();
+    });
+    document.getElementById('lb-research')?.addEventListener('click', () => {
+      this.researchOpen = true;
+      this.renderModal();
+    });
+    const fsNow = foodSupplyInfo(c, this.state.local!, this.tradePreview(this.state.activeColonyIndex ?? 0, c.tick + 1).food);
+    const fsStateTxt = fsNow.rationing ? '🔴 Kritisch — Notrationierung (Verbrauch 50 %)'
+      : fsNow.balance > 0 ? '🟢 Ausreichend (Wachstum möglich)'
+      : fsNow.balance === 0 ? '🟡 Ausgeglichen (kein Wachstum)'
+      : '🟠 Unterversorgung (kein Wachstum, Warnung)';
+    const staffNow = staffingSummary(c);
+    const unreadNow = notifs.filter((n) => !this.readNotificationIds.has(n.id));
+    const planetObj = this.state.system.planets[this.state.selectedPlanetId ?? 0];
+    const kindNow = this.currentPlanetKind();
+    el<HTMLDivElement>('panel-content').innerHTML = `
+      ${colonySwitch ? `<div class="box" style="padding:8px 12px;margin-bottom:0">${colonySwitch}</div>` : ''}
+      ${foundingReq ? `<div class="box" style="border-color:var(--accent)"><b>Gründung ausstehend:</b> Zuerst <b>${BUILDING_DEFS[foundingReq].labelDe}</b> bauen (Bauleiste 🌿 oder Verwaltung).</div>` : ''}
+      ${zd ? `<div class="box">
+        <h3>ZONEN &amp; NACHFRAGE</h3>
+        ${demandRow('Wohngebiete (R)', zd.residential)}
+        ${demandRow('Gewerbegebiete (C)', zd.commercial)}
+        ${demandRow('Industriegebiete (I)', zd.industrial)}
+        <p>Versorgung <b>${zd.supplyScore}/100</b> · Wohnraum frei ${zd.freeHousing} · Arbeitsplätze ${zd.jobs} · freie Kolonisten ${zd.freeColonists}<br>
+        Planet: ${zd.planetKind} · Energie ${zd.energyNet >= 0 ? '+' : ''}${zd.energyNet} · Nahrung ${zd.foodBalance >= 0 ? '+' : ''}${zd.foodBalance}/Tag<br>
+        <small>Zonen über die Bauleiste unten (🏠 Kategorie 6) zeichnen, 🧹 hebt sie auf. Gebäude entstehen automatisch bei Nachfrage &amp; Versorgung.</small></p>
+      </div>` : ''}
+      <div class="box">
+        <h3>NAHRUNGSVERSORGUNG</h3>
+        <div class="kv">
+          <span class="k">Vorrat</span><span class="v">${Math.floor(fsNow.stock)} / ${fsNow.capacity}</span>
+          <span class="k">Produktion</span><span class="v">+${Math.round(fsNow.production * 10) / 10}/Tag${fsNow.tradeDelta ? ` · Handel ${fsNow.tradeDelta > 0 ? '+' : ''}${fsNow.tradeDelta}` : ''}</span>
+          <span class="k">Verbrauch</span><span class="v">${Math.round(fsNow.consumptionEffective * 10) / 10}/Tag${fsNow.rationing ? ` (normal ${fsNow.consumptionNormal})` : ''}</span>
+          <span class="k">Bilanz</span><span class="v" style="color:${fsNow.balance > 0 ? 'var(--ok)' : fsNow.balance < 0 ? 'var(--err)' : 'var(--accent)'}">${fsNow.balance > 0 ? '+' : ''}${Math.round(fsNow.balance * 10) / 10}/Tag</span>
+          <span class="k">Reichweite</span><span class="v">${fsNow.rangeDays === null ? '∞ (kein Verbrauch)' : `${fsNow.rangeDays} Tage`}</span>
+          <span class="k">Zufriedenheit</span><span class="v">${fsNow.satisfaction} %</span>
+          <span class="k">Zustand</span><span class="v">${fsNow.rationing ? '🔴 Kritisch (Rationierung)' : fsNow.balance > 0 ? '🟢 Ausreichend' : fsNow.balance === 0 ? '🟡 Ausgeglichen' : '🟠 Unterversorgung'}</span>
+        </div>
+        <p id="colony-msg" style="margin-top:8px">${this.colonyMsg}</p>
+      </div>
+`;
     document.querySelectorAll<HTMLButtonElement>('[data-switch-colony]').forEach((btn) => {
       btn.addEventListener('click', () => this.selectColony(Number(btn.dataset.switchColony)));
     });
@@ -1115,6 +2751,7 @@ class App {
     document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.tool = btn.dataset.tool as Tool;
+        this.pendingRotation = 0;
         if (this.tool !== 'ROUTE') {
           this.routeSourceId = null;
           this.routeSourceCell = null;
@@ -1123,7 +2760,29 @@ class App {
         this.draw();
       });
     });
-    el<HTMLButtonElement>('btn-tick').addEventListener('click', () => this.doTick());
+    document.getElementById('btn-tick')?.addEventListener('click', () => this.doTick());
+    document.getElementById('btn-open-management')?.addEventListener('click', () => {
+      this.managementOpen = true;
+      this.selectedBuildingId = null;
+      this.notificationsOpen = false;
+      this.renderModal();
+    });
+    document.querySelectorAll<HTMLButtonElement>('[data-research]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const colony = this.state.colony;
+        const def = RESEARCH_DEFS.find((r) => r.id === btn.dataset.research);
+        if (!colony || !def || hasResearch(colony, def.id) || colony.ore < def.costOre || colony.goods < def.costGoods) return;
+        colony.ore -= def.costOre;
+        colony.goods -= def.costGoods;
+        (colony.research ??= []).push(def.id);
+        this.colonyMsg = `Technologie erforscht: ${def.labelDe}.`;
+        this.refresh();
+      }));
+    document.getElementById('btn-notifications')?.addEventListener('click', () => {
+      this.selectedBuildingId = null;
+      this.notificationsOpen = true;
+      this.renderModal();
+    });
     document.querySelectorAll<HTMLButtonElement>('[data-speed]').forEach((btn) => {
       btn.addEventListener('click', () => this.setSpeed(Number(btn.dataset.speed)));
     });
@@ -1137,9 +2796,13 @@ class App {
   }
 }
 
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
 function storageCapText(c: GameState['colony']): string {
   if (!c) return '—';
-  let cap = 100;
+  let cap = BASE_STORAGE_CAPACITY;
   for (const b of c.buildings) cap += BUILDING_DEFS[b.type].storageBonus;
   return String(cap);
 }

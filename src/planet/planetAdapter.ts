@@ -14,6 +14,7 @@
 import { clamp, roundClamp } from '../core/util';
 import { MEDIUM_REGION, POCKET_REGION, type WorldGenParams } from '../worldgen/params';
 import type { Planet } from '../system/starSystem';
+import { classifyPlanetKind } from '../colony/zones';
 
 export function planetSeedString(systemSeed: string, planetId: number): string {
   return `${systemSeed}:planet:${planetId}`;
@@ -27,6 +28,7 @@ export function planetToWorldParams(planet: Planet): WorldGenParams {
   const base = planet.radiusKm < 6371 * 0.9 ? POCKET_REGION : MEDIUM_REGION;
   const p = cloneParams(base);
   p.title = `${planet.name} (${base.title})`;
+  p.planetKind = classifyPlanetKind(planet);
 
   // Temperaturbereich um planetare Mitteltemperatur (DF-Skala 0..100 gedanklich;
   // Presets nutzen 25..75). Zentrum: 50 bei 15°C, +0,5 pro °C.

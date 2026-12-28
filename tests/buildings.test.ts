@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import type { LocalMap, LocalTile } from '../src/local/localMap';
 import {
   BUILDING_DEFS, newColony, placeBuilding, removeBuilding,
-  buildingAtCell, footprintCells, canPlaceBuilding, validatePlacement,
+  buildingAtCell, footprintCells, canPlaceBuilding, validatePlacement, START_ORE,
 } from '../src/colony/simulation';
 
 /** Synthetische 12×12-Karte: alles Grasland, Erz/Wasser pro Zelle steuerbar. */
@@ -91,7 +91,7 @@ describe('Gebäude-Grundflächen (Footprints)', () => {
     const c = newColony();
     expect(canPlaceBuilding(c, local, 'STORAGE', 0, 0)).toBe(true);
     expect(validatePlacement(c, local, 'STORAGE', 0, 0)).toBeNull();
-    expect(c.ore).toBe(120); // keine Kosten abgebucht
+    expect(c.ore).toBe(START_ORE); // keine Kosten abgebucht
     expect(placeBuilding(c, local, 'STORAGE', 0, 0).ok).toBe(true);
     expect(canPlaceBuilding(c, local, 'STORAGE', 2, 2)).toBe(false); // überlappt (0..3)
     expect(validatePlacement(c, local, 'STORAGE', 2, 2)).toBe('OCCUPIED');

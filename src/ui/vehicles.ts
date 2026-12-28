@@ -9,7 +9,7 @@
  * Positionen sind reine Funktionen der Zeit — kein akkumulierter Zustand.
  */
 import {
-  footprintCells, roadList, manualRoutes,
+  BUILDING_DEFS, footprintCells, roadList, manualRoutes, isUnderConstruction,
   type ColonyState, type PlacedBuilding,
 } from '../colony/simulation';
 import type { LocalMap } from '../local/localMap';
@@ -45,6 +45,17 @@ export interface VehiclePose {
 }
 
 const SPEED_CELLS_PER_SEC = 5;
+
+/**
+ * Fahrzeug-Uhr: Anzeigezeit nur im Gleichschritt mit der Spielgeschwindigkeit.
+ * Stufe 0 (Pause) = Uhr steht, Fahrzeuge/Shuttles bewegen sich nicht.
+ * Stufe 1..3 skaliert die Anzeigezeit wie die Tag-Ticks (×1/×2/×3).
+ */
+export function advanceVehicleClock(currentSec: number, dtSec: number, speedLevel: number): number {
+  if (!(dtSec > 0)) return currentSec;
+  const level = Math.min(3, Math.max(0, Math.round(speedLevel)));
+  return currentSec + dtSec * level;
+}
 const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
 
 function bfsRoadPath(
@@ -92,7 +103,7 @@ export function dockingCells(
 ): Array<{ x: number; y: number }> {
   const out: Array<{ x: number; y: number }> = [];
   const seen = new Set<string>();
-  for (const c of footprintCells(b.type, b.x, b.y)) {
+  for (const c of footprintCells(b.type, b.x, b.y, b.rotation)) {
     for (const [dx, dy] of DIRS) {
       const nx = c.x + dx, ny = c.y + dy;
       const key = `${nx},${ny}`;
@@ -116,15 +127,10 @@ export function hasRoadPath(colony: ColonyState, local: LocalMap, a: PlacedBuild
 
 function cargoKindForProducer(type: PlacedBuilding['type']): CargoKind {
   if (type === 'MINE') return 'ore';
-  if (type === 'HYDROPONICS') return 'food';
+  if (BUILDING_DEFS[type].foodProduce) return 'food';
   return 'goods';
 }
 
-const AUTO_PAIRS: Record<string, string[]> = {
-  MINE: ['FACTORY', 'STORAGE', 'LOGISTICS_HUB'],
-  FACTORY: ['HABITAT', 'STORAGE', 'LOGISTICS_HUB'],
-  HYDROPONICS: ['HABITAT', 'LOGISTICS_HUB'],
-};
 
 /**
  * Alle Fahrten: Auto-Paare zu JEDEM Verbraucher im selben Straßen-Netz
@@ -144,6 +150,7 @@ export function localTrips(colony: ColonyState, local: LocalMap): VehicleTrip[] 
   const seenPair = new Map<string, VehicleTrip>();
   const addTrip = (from: PlacedBuilding, to: PlacedBuilding, manual: boolean): void => {
     if (from.id === to.id) return;
+    if (isUnderConstruction(from) || isUnderConstruction(to)) return; // Baustellen: kein Verkehr
     const kind = cargoKindForProducer(from.type);
     const pairKey = `${from.id}->${to.id}:${kind}`;
     const existing = seenPair.get(pairKey);
@@ -172,12 +179,28 @@ export function localTrips(colony: ColonyState, local: LocalMap): VehicleTrip[] 
     trips.push(trip);
   };
 
-  // Auto-Fahrten zu allen Verbrauchern (nicht nur dem nächsten).
+  // Auto-Fahrten entlang der Produktionskette:
+  // Mine → Industrie (Erz) + Lager; Industrie → Lager (Güter);
+  // Nahrung (Hydroponik & Planetfarmen) → Gewerbe + Lager;
+  // Lager → Logistikzentrum (freigegebene Ware), Gewerbe (Warenversorgung) + Wohnhäuser.
+  const isIndustry = (b: PlacedBuilding): boolean => !!BUILDING_DEFS[b.type].goodsProduce;
+  const isFoodProducer = (b: PlacedBuilding): boolean => !!BUILDING_DEFS[b.type].foodProduce;
+  const isCommercial = (b: PlacedBuilding): boolean => BUILDING_DEFS[b.type].goodsInput !== undefined;
   for (const prod of colony.buildings) {
-    const wants = AUTO_PAIRS[prod.type];
-    if (!wants) continue;
-    for (const cons of colony.buildings) {
-      if (cons.id === prod.id || !wants.includes(cons.type)) continue;
+    let targets: PlacedBuilding[];
+    if (prod.type === 'MINE') {
+      targets = colony.buildings.filter((b) => isIndustry(b) || b.type === 'STORAGE');
+    } else if (isIndustry(prod)) {
+      targets = colony.buildings.filter((b) => b.type === 'STORAGE');
+    } else if (isFoodProducer(prod)) {
+      targets = colony.buildings.filter((b) => isCommercial(b) || b.type === 'STORAGE');
+    } else if (prod.type === 'STORAGE') {
+      targets = colony.buildings.filter((b) => b.type === 'LOGISTICS_HUB' || isCommercial(b) || BUILDING_DEFS[b.type].housing > 0);
+    } else {
+      continue;
+    }
+    for (const cons of targets) {
+      if (cons.id === prod.id) continue;
       addTrip(prod, cons, false);
     }
   }

@@ -21,7 +21,7 @@
 
 export type Biome =
   | 'SWAMP' | 'DESERT' | 'FOREST' | 'MOUNTAINS' | 'OCEAN'
-  | 'GLACIER' | 'TUNDRA' | 'GRASSLAND' | 'HILLS';
+  | 'GLACIER' | 'TUNDRA' | 'GRASSLAND' | 'HILLS' | 'LAVA';
 
 export interface TileFields {
   elevation: number;   // 0..400 (DF-Skala)
@@ -64,7 +64,25 @@ export function isFreezing(temperature: number): boolean {
   return temperature < BIOME_THRESHOLDS.freezingBelow;
 }
 
-export function classifyBiome(t: TileFields): Biome {
+export function classifyBiome(t: TileFields, allowedBiomes?: readonly Biome[], planetKind?: string): Biome {
+  const raw = classifyBiomeRaw(t);
+  // Lavaplanet: Tiefland ist flüssige Lava statt Ozean/Wüste (kein Wasser!).
+  if (planetKind === 'LAVA') {
+    if (raw === 'OCEAN') return 'LAVA';
+    if (raw === 'DESERT' && t.elevation <= 299) return 'LAVA';
+    if (raw === 'HILLS' && t.elevation <= 99) return 'LAVA';
+  }
+  if (!allowedBiomes || allowedBiomes.includes(raw)) return raw;
+  const order: Biome[] = t.elevation >= 300
+    ? ['MOUNTAINS', 'HILLS', 'DESERT']
+    : t.temperature < BIOME_THRESHOLDS.freezingBelow
+      ? ['GLACIER', 'TUNDRA', 'HILLS', 'DESERT']
+      : ['DESERT', 'HILLS', 'GRASSLAND', 'TUNDRA', 'MOUNTAINS'];
+  for (const cand of order) if (allowedBiomes.includes(cand)) return cand;
+  return allowedBiomes[0];
+}
+
+function classifyBiomeRaw(t: TileFields): Biome {
   const T = BIOME_THRESHOLDS;
   const band = elevationBand(t.elevation);
   const freezing = isFreezing(t.temperature);
@@ -99,6 +117,7 @@ export const BIOME_COLORS: Record<Biome, string> = {
   TUNDRA: '#b7c9b8',
   GRASSLAND: '#7cb342',
   HILLS: '#a1887f',
+  LAVA: '#d95f26',
 };
 
 export const BIOME_LABELS_DE: Record<Biome, string> = {
@@ -111,4 +130,5 @@ export const BIOME_LABELS_DE: Record<Biome, string> = {
   TUNDRA: 'Tundra',
   GRASSLAND: 'Grasland',
   HILLS: 'Hügelland',
+  LAVA: 'Lava',
 };

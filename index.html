@@ -12,17 +12,25 @@
         <div class="brand">STARCOLONY</div>
         <nav id="viewnav">
           <button data-view="system" class="navbtn active">Sonnensystem</button>
-          <button data-view="world" class="navbtn" disabled>Planet / Embark</button>
-          <button data-view="colony" class="navbtn" disabled>Kolonie</button>
+          <button data-view="orbit" class="navbtn" disabled>🛰 Orbit</button>
+          <button data-view="world" class="navbtn" disabled>Planetoberfläche</button>
+          <button data-view="colony" class="navbtn" disabled>🏗 Bauplatz</button>
         </nav>
-        <select id="colony-select" class="hidden" title="Kolonie auswählen (mehrere Kolonien auf diesem Planeten)"></select>
         <div id="resources" class="hidden">
           <span>⬡ Erz <b id="res-ore">0</b><span id="res-ore-d" class="delta"></span></span>
           <span>⚙ Güter <b id="res-goods">0</b><span id="res-goods-d" class="delta"></span></span>
           <span>🌿 Nahrung <b id="res-food">0</b><span id="res-food-d" class="delta"></span></span>
           <span>⚡ Energie <b id="res-energy">0</b>/<b id="res-energycap">0</b><span id="res-energy-d" class="delta"></span></span>
-          <span>👥 Bevölkerung <b id="res-pop">0</b>/<b id="res-housing">0</b></span>
+          <span title="Bevölkerung / Wohnraum · freie Kolonisten ohne Arbeitsplatz">👥 Bevölkerung <b id="res-pop">0</b>/<b id="res-housing">0</b> · <b id="res-free">0</b> frei</span>
           <span>🕐 Tag <b id="res-tick">0</b></span>
+        </div>
+        <div id="top-speed" class="hidden">
+          <button data-top-speed="0" title="Pause">Pause</button>
+          <button data-top-speed="1" title="Normale Geschwindigkeit">×1</button>
+          <button data-top-speed="2" title="Doppelt">×2</button>
+          <button data-top-speed="3" title="Dreifach">×3</button>
+          <button id="btn-top-notifications">⚠️ Meldungen (0)</button>
+          <button id="btn-help" title="Hilfe / Steuerung">?</button>
         </div>
         <div class="savebox">
           <button id="btn-save">Speichern</button>
@@ -35,10 +43,20 @@
         <aside id="leftpanel" class="hidden"><div id="leftpanel-content"></div></aside>
         <section id="stage">
           <canvas id="game-canvas" width="960" height="640"></canvas>
+          <div id="system-label-layer" class="hidden"></div>
+          <div id="map-controls" class="hidden">
+            <div class="row"><button id="btn-level-down">Ebene ↓</button><span id="level-readout">0</span><button id="btn-level-up">Ebene ↑</button></div>
+            <div class="row"><button id="btn-zoom-out">Zoom −</button><span id="zoom-level">×1.0</span><button id="btn-zoom-in">Zoom +</button><button id="btn-zoom-reset">Ansicht zurücksetzen</button></div>
+            <label id="chk-resources-wrap"><input id="chk-resources" type="checkbox" /> Ressourcen-Overlay</label>
+          </div>
         </section>
         <aside id="sidepanel">
           <div id="panel-content"></div>
         </aside>
+        <div id="build-dock" class="hidden">
+          <div id="build-popup" class="hidden"></div>
+          <div id="build-bar"></div>
+        </div>
       </main>
 
       <footer id="statusbar">
@@ -46,6 +64,8 @@
         <span id="seed-text"></span>
       </footer>
     </div>
+    <div id="hover-tip" class="hidden"></div>
+    <div id="modal-root"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
