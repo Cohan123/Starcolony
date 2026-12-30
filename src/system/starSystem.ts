@@ -205,3 +205,23 @@ export function habitabilityScore(p: Planet): number {
   const atmoScore = p.atmosphere === 'STANDARD' || p.atmosphere === 'THICK' ? 85 : p.atmosphere === 'THIN' ? 45 : 10;
   return Math.round((tempScore * 0.45 + gravScore * 0.3 + atmoScore * 0.25));
 }
+
+/**
+ * Leichtgewichtige Sternbeschreibung für die Galaxiekarte (Phase 2).
+ * Zieht exakt dieselben ersten RNG-Werte wie `generateStarSystem`, sodass
+ * die Zusammenfassung mit dem später (lazy) erzeugten vollen System
+ * übereinstimmt — ohne Planeten/Monde zu generieren.
+ */
+export function generateStarSummary(seedRaw: string): Star {
+  const seeds = deriveSeeds(seedRaw);
+  const rng = new Rng(seeds.world);
+  const nameRng = new Rng(seeds.name);
+  const sc = rng.pick(STAR_CLASSES);
+  return {
+    name: generatedName(nameRng),
+    spectralClass: rng.chance(0.5) ? `${sc.cls}${rng.nextInt(0, 9)}` : sc.cls,
+    tempK: Math.round(sc.tempK * rng.floatBetween(0.94, 1.06)),
+    luminosity: rng.floatBetween(sc.lum[0], sc.lum[1]),
+    massSolar: rng.floatBetween(sc.mass[0], sc.mass[1]),
+  };
+}

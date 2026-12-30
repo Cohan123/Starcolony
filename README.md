@@ -23,6 +23,9 @@ npm run build      # Produktions-Build nach dist/
 ```
 src/core/      rng.ts (Seed-Ableitung, 4 Streams wie DF-UI), util.ts
 src/system/    starSystem.ts — Sterne/Planeten/Monde, deterministisch
+src/galaxy/    galaxy.ts — Galaxie-Seed, 48 Systeme (Spiralarme), Hyperraum-Links,
+               Entdeckung/Scan, Routen/Reisezeit; galaxySession.ts — Mehrsystem-
+               Sitzung (Stash/Restore, Lazy-Generierung, Uhr-Ankunft, Tick)
 src/planet/    planetAdapter.ts — Planet -> DF-Weltgen-Parameter + Seeds
 src/worldgen/  params.ts (DF-Schema + exakte Presets), fields.ts (Feldkern,
                Schnittstelle FieldGenerator), biomes.ts, hydrology.ts
@@ -40,7 +43,9 @@ src/colony/    simulation.ts — Gebäude, Energie, Produktion, Ticks
 src/time/      simulationClock.ts — globale Simulationsuhr, Tag/Nacht,
                Jahreszeiten (Rotation/Kepler/Achsneigung), Tagesgrenzen
 src/save/      savegame.ts — vollständiger Spielstand (JSON)
-src/ui/        systemView.ts, worldView.ts, colonyView.ts (Canvas),
+src/ui/        galaxyView3d.ts (Three.js-3D-Galaxiekarte), galaxyView.ts (2D-Fallback),
+               systemView.ts, systemView3d.ts (Three.js-Sonnensystem),
+               orbitView3d.ts (Three.js-Orbit), worldView.ts, colonyView.ts (Canvas),
                tileset.ts (CrunchyTile-Blob-Autotiling über Layer-Stapel),
                landscape.ts (Landschafts-Deko + Profil aus den Landeplatz-Feldern),
                camera.ts (Zoom/Schwenk für Welt- und Kolonieansicht),
@@ -75,6 +80,29 @@ Tageslicht) und **Jahreszeiten** (Frühling/Sommer/Herbst/Winter, Jahr,
 Einstrahlungsfaktor) berechnet und in der Topbar, im Kolonie-Panel/der
 Verwaltung, in den Orbit-/Welt-Panels sowie als dezente Tag/Nacht- und
 Klima-Tönung der Bauplatzkarte sichtbar gemacht.
+
+## Galaxie & Erforschung (Phase 2)
+
+Der Spielstand enthält eine deterministische **Galaxie** (`GameState.galaxy`,
+`src/galaxy/galaxy.ts`) mit 48 Systemen auf vier Spiralarmen, Hyperraum-
+Verbindungen, Entdeckungs-/Besuchszustand und optional einer laufenden Reise.
+Jedes System hat einen Seed; das Heimatsystem nutzt den Start-Seed. **Lazy
+Generation:** Volle Sonnensysteme, Planetenoberflächen und Kolonien werden
+erst beim Besuch erzeugt und dann unter `GameState.systemStates` gespeichert
+(Entscheidung Phase 2: 48 Systeme, ferne Systeme abstrahiert, besuchte/aktive
+voll simuliert). Nicht aktive Systeme laufen mit der globalen Uhr weiter
+(Handel, Kolonien, Zonen, Orbit).
+
+Die **3D-Galaxiekarte** (`src/ui/galaxyView3d.ts`, Three.js) zeigt echte
+3D-Sternkugeln mit Leucht-Sprites, Verbindungen, HTML-Labels (nur für
+entdeckte Systeme), Auswahl-/Standortringe, Reiseroute und Schiff; Kamera
+Pan/Zoom, Doppelklick startet Reise oder öffnet per Fokusübergang das
+bestehende 3D-Sonnensystem. Ohne WebGL greift die 2D-Karte (`galaxyView.ts`).
+Reisen sind nur zu entdeckten Systemen über Hyperraum-Links möglich
+(Tempo 2,5 Lj/Tag auf der globalen Uhr, Ankunft schaltet das Zielsystem
+aktiv); nach Ankunft werden Nachbarn und Systeme in Scan-Reichweite
+(85 Lj) entdeckt. Alt-Spielstände ohne Galaxie werden aus dem bisherigen
+System-Seed migriert (Heimatsystem = bisheriges System).
 
 ## Oberflächen-Tilesets (CrunchyTile, CC0)
 

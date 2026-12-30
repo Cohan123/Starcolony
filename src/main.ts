@@ -24,6 +24,16 @@ import {
 } from './colony/simulation';
 import { PRODUCTION_DEFS, type ProductionType } from './colony/production';
 import { SystemView } from './ui/systemView';
+import {
+  GALAXY_HOME_ID, GALAXY_SCAN_RANGE_LY, GALAXY_TRAVEL_SPEED_LY_PER_DAY,
+  findGalaxyPath, galaxyDiscovery, galaxyDistanceLy, galaxyNode, startGalaxyTravel,
+  travelProgress, travelRemainingDays,
+} from './galaxy/galaxy';
+import {
+  advanceGalaxyTravel, ensureGalaxy, tickStoredSystemsDay,
+} from './galaxy/galaxySession';
+import { GalaxyView3D } from './ui/galaxyView3d';
+import { GalaxyView } from './ui/galaxyView';
 import { WorldView, type HydrologyOverlay } from './ui/worldView';
 import { ColonyView, drawBuildingArt } from './ui/colonyView';
 import { OrbitView3D } from './ui/orbitView3d';
@@ -51,7 +61,7 @@ import {
   SOLAR_ENERGY_BONUS, STATION_GOODS_PER_DAY, type OrbitalBuildingType,
 } from './orbit/orbital';
 
-type ViewName = 'system' | 'orbit' | 'world' | 'colony'; // 'colony' (lokale Karte) ist im Experiment nur noch Dormant-Code, keine Navigation mehr dorthin
+type ViewName = 'galaxy' | 'system' | 'orbit' | 'world' | 'colony'; // 'colony' (lokale Karte) ist im Experiment nur noch Dormant-Code, keine Navigation mehr dorthin
 type Tool = BuildingType | 'INFO' | 'ROAD' | 'RAIL' | 'ROUTE' | 'DEMOLISH' | 'ZONE_RESIDENTIAL' | 'ZONE_COMMERCIAL' | 'ZONE_INDUSTRIAL' | 'ZONE_CLEAR';
 
 const SAVE_KEY = 'starcolony-save-v1';
@@ -90,10 +100,19 @@ class App {
   private ctx: CanvasRenderingContext2D;
   private state: GameState;
   private world: GeneratedWorld | null = null;
-  private view: ViewName = 'system';
+  private view: ViewName = 'galaxy';
   private readonly systemView = new SystemView();
   private readonly worldView = new WorldView();
   private readonly colonyView = new ColonyView();
+  private readonly galaxyView2d = new GalaxyView();
+  private galaxy3d: GalaxyView3D | null = null;
+  private galaxy3dFailed = false;
+  private galaxy3dVisible = false;
+  private lastGalaxyFrameMs = 0;
+  /** Markiertes/ausgewähltes System auf der Galaxiekarte. */
+  private galaxySelectedId: number | null = 0;
+  private galaxyHoverId: number | null = null;
+  private galaxyShowLabels = true;
   private selectedPlanetId: number | null = null;
   private hoverPlanetId: number | null = null;
   private selectedTile: number | null = null;
@@ -157,6 +176,7 @@ class App {
     this.ctx = ctx;
     const seed = randomSeedString(new Rng(Date.now() & 0xffffffff));
     this.state = newGame(seed);
+    this.galaxySelectedId = ensureGalaxy(this.state).currentSystemId;
     this.bindEvents();
     this.refresh();
     // Oberflächen-Sheets laden; bis dahin zeichnen die Views Farbflächen.
@@ -166,7 +186,7 @@ class App {
     // Simulationszeit; die Schleife selbst hat keine eigene Spielzeit mehr.
     let lastFrame = 0;
     const animLoop = (now: number): void => {
-      if ((this.view === 'colony' || this.view === 'world' || this.view === 'orbit' || this.view === 'system') && now - lastFrame > 33) {
+      if ((this.view === 'colony' || this.view === 'world' || this.view === 'orbit' || this.view === 'system' || this.view === 'galaxy') && now - lastFrame > 33) {
         lastFrame = now;
         this.draw();
       }
@@ -200,7 +220,15 @@ class App {
     });
     this.canvas.addEventListener('click', (ev) => this.onClick(ev));
     this.canvas.addEventListener('wheel', (ev) => this.onWheel(ev), { passive: false });
-    this.canvas.addEventListener('dblclick', () => this.resetZoom());
+    this.canvas.addEventListener('dblclick', (ev) => {
+      if (this.view === 'galaxy' && !this.galaxy3d) {
+        const { x, y } = this.canvasPos(ev);
+        const id = this.galaxyView2d.systemAt(x, y);
+        if (id !== null) this.activateGalaxySystem(id);
+        return;
+      }
+      this.resetZoom();
+    });
     document.addEventListener('keydown', (ev) => this.onKeyDown(ev));
 
     el<HTMLButtonElement>('btn-save').addEventListener('click', () => this.saveGame());
@@ -609,6 +637,12 @@ class App {
         this.hoverPlanetId = this.systemView.planetAt(x, y);
         this.draw();
       }
+    } else if (this.view === 'galaxy' && !this.galaxy3dVisible) {
+      const id = this.galaxyView2d.systemAt(x, y);
+      if (id !== this.galaxyHoverId) {
+        this.galaxyHoverId = id;
+        this.draw();
+      }
     } else if (this.view === 'world' && this.world) {
       this.hoverTile = this.worldView.tileAt(x, y, this.world);
       this.draw();
@@ -623,6 +657,15 @@ class App {
   private onClick(ev: MouseEvent): void {
     if (this.suppressClick) { this.suppressClick = false; return; } // war ein Pan-Drag
     const { x, y } = this.canvasPos(ev);
+    if (this.view === 'galaxy') {
+      if (this.galaxy3dVisible) return; // Auswahl läuft über die 3D-Canvas (Raycast)
+      const id = this.galaxyView2d.systemAt(x, y);
+      if (id !== null) {
+        this.galaxySelectedId = id;
+        this.refresh();
+      }
+      return;
+    }
     if (this.view === 'system') {
       if (this.system3dVisible) return; // Auswahl läuft über die 3D-Canvas (Raycast)
       const id = this.systemView.planetAt(x, y);
@@ -1749,13 +1792,28 @@ class App {
 
   private applyLoaded(state: GameState): void {
     this.state = state;
+    this.ensureGalaxyState();
     this.world = state.world ? deserializeWorld(state.world) : null;
     this.selectedPlanetId = state.selectedPlanetId;
     this.selectedTile = state.landingTileIndex ?? null;
+    this.galaxySelectedId = this.state.galaxy?.currentSystemId ?? 0;
+    this.galaxyHoverId = null;
+    this.selectedOrbitalId = null;
+    this.selectedColonyOrbitIndex = null;
+    this.hoverPlanetId = null;
+    this.hoverCell = null;
+    this.system3d?.clearFocus();
     this.view = state.world ? 'world' : 'system';
     this.managementOpen = false;
     this.stopAutoplay();
     this.refresh();
+  }
+
+  private ensureGalaxyState(): void {
+    const g = ensureGalaxy(this.state);
+    if (this.galaxySelectedId === null || !galaxyNode(g, this.galaxySelectedId)) {
+      this.galaxySelectedId = g.currentSystemId;
+    }
   }
 
   // ---------- Aktionen ----------
@@ -1829,8 +1887,8 @@ class App {
   private doTick(): void {
     const next = advanceToNextDay(this.state.simTime ?? newSimulationTime(0));
     this.state.simTime = next.time;
-    const records = this.allColonies();
-    if (records.length) this.runDayTick(next.day);
+    this.checkGalaxyArrival();
+    this.runDayTick(next.day);
     this.updateResourceBar();
     this.updateClockDisplay();
     this.draw();
@@ -1846,15 +1904,23 @@ class App {
     const cur = this.state.simTime ?? newSimulationTime(0);
     const res = advanceClock(cur, this.speedLevel, 1);
     this.state.simTime = res.time;
+    const arrived = this.checkGalaxyArrival();
     for (const day of res.dayBoundaries) this.runDayTick(day);
-    if (!res.dayBoundaries.length) this.updateClockDisplay();
+    if (!res.dayBoundaries.length && !arrived) this.updateClockDisplay();
+    if (this.view === 'galaxy') this.updateGalaxyTravelReadout();
   }
 
   /** Tages-Scheduler: Transporte, Kolonien, Zonen und Orbit-Nachschub für alle Kolonien. */
   private runDayTick(day: number): void {
+    // Gespeicherte (nicht aktive) Systeme laufen mit der globalen Uhr weiter
+    // (Handel, Kolonien, Zonen, Orbit) — auch wenn das aktive System keine
+    // Kolonien hat.
+    const stored = tickStoredSystemsDay(this.state);
     const records = this.allColonies();
     if (!records.length) {
       this.updateClockDisplay();
+      this.renderPanel();
+      this.draw();
       return;
     }
     // 1) Transporte: Ankünfte → neue Sendungen (vor dem Tick).
@@ -1904,7 +1970,8 @@ class App {
       : '';
     const activeTradeOre = trade.perColonyOre.get(activeTile) ?? 0;
     const activeTradeGoods = trade.perColonyGoods.get(activeTile) ?? 0;
-    this.colonyMsg = `Tag ${day}: ${records.length} Kolonie(n) — gesamt +${minedTotal} Erz, +${producedTotal} Güter${activeTradeOre !== 0 || activeTradeGoods !== 0 ? ` (diese: ${activeTradeOre >= 0 ? '+' : ''}${activeTradeOre} Erz, ${activeTradeGoods >= 0 ? '+' : ''}${activeTradeGoods} Güter Handel)` : ''}; ${connectedTotal} Gebäude verbunden.${flowTxt}`;
+    const storedTxt = stored.systems > 0 ? ` Weitere Systeme: ${stored.systems} mit ${stored.colonies} Kolonie(n) getickt.` : '';
+    this.colonyMsg = `Tag ${day}: ${records.length} Kolonie(n) — gesamt +${minedTotal} Erz, +${producedTotal} Güter${activeTradeOre !== 0 || activeTradeGoods !== 0 ? ` (diese: ${activeTradeOre >= 0 ? '+' : ''}${activeTradeOre} Erz, ${activeTradeGoods >= 0 ? '+' : ''}${activeTradeGoods} Güter Handel)` : ''}; ${connectedTotal} Gebäude verbunden.${flowTxt}${storedTxt}`;
     this.updateResourceBar();
     this.updateClockDisplay();
     this.renderPanel();
@@ -1998,6 +2065,12 @@ class App {
   }
 
   private draw(): void {
+    if (this.view !== 'galaxy' && this.galaxy3dVisible) {
+      this.galaxy3d?.setVisible(false);
+      this.galaxy3dVisible = false;
+      const gc = document.getElementById('game-canvas');
+      if (gc) gc.style.display = '';
+    }
     if (this.view !== 'orbit' && this.orbit3dVisible) {
       this.orbit3d?.setVisible(false);
       const gc = document.getElementById('game-canvas');
@@ -2012,7 +2085,9 @@ class App {
       this.system3d?.cancelFocus();
       this.system3dFlyPlanetId = null;
     }
-    if (this.view === 'system') {
+    if (this.view === 'galaxy') {
+      this.drawGalaxy();
+    } else if (this.view === 'system') {
       this.drawSystem();
     } else if (this.view === 'orbit') {
       this.drawOrbit();
@@ -2042,6 +2117,205 @@ class App {
         daylight: timeState?.daylight,
         seasonalFactor: timeState?.seasonalFactor,
       });
+    }
+  }
+
+  /** Galaxiekarte: Three.js-3D (Standard) mit 2D-Canvas-Fallback. */
+  private drawGalaxy(): void {
+    const galaxy = ensureGalaxy(this.state);
+    this.ensureGalaxyState();
+    if (!this.galaxy3d && !this.galaxy3dFailed) {
+      try {
+        const stage = document.getElementById('stage');
+        if (stage) {
+          this.galaxy3d = new GalaxyView3D(
+            stage,
+            (id) => {
+              if (id !== null) this.galaxySelectedId = id;
+              this.refresh();
+            },
+            (id) => {
+              if (id !== this.galaxyHoverId) {
+                this.galaxyHoverId = id;
+                this.draw();
+              }
+            },
+            (id) => this.activateGalaxySystem(id),
+          );
+        }
+      } catch {
+        this.galaxy3dFailed = true;
+      }
+    }
+    const gc = document.getElementById('game-canvas');
+    if (this.galaxy3d) {
+      if (gc) gc.style.display = 'none';
+      const now = performance.now();
+      const dt = this.lastGalaxyFrameMs ? Math.min(0.1, (now - this.lastGalaxyFrameMs) / 1000) : 0;
+      this.lastGalaxyFrameMs = now;
+      this.galaxy3d.setVisible(true);
+      this.galaxy3dVisible = true;
+      const stage = document.getElementById('stage');
+      if (stage) this.galaxy3d.resize(stage);
+      this.galaxy3d.setDisplayOptions({ showLabels: this.galaxyShowLabels });
+      this.galaxy3d.show({
+        galaxy,
+        selectedId: this.galaxySelectedId,
+        hoverId: this.galaxyHoverId,
+        simDays: this.currentSimDays(),
+        showLabels: this.galaxyShowLabels,
+      }, dt);
+      this.updateGalaxyTravelReadout();
+      return;
+    }
+    if (gc) gc.style.display = '';
+    this.galaxy3dVisible = false;
+    this.galaxyView2d.draw(this.ctx, galaxy, {
+      selectedId: this.galaxySelectedId,
+      hoverId: this.galaxyHoverId,
+      simDays: this.currentSimDays(),
+    });
+    this.updateGalaxyTravelReadout();
+  }
+
+  /** Aktualisiert die Reise-Fortschrittsanzeige im Galaxie-Panel (wenn vorhanden). */
+  private updateGalaxyTravelReadout(): void {
+    const g = this.state.galaxy;
+    const travel = g?.travel;
+    if (!g || !travel) return;
+    const txt = document.getElementById('galaxy-travel-text');
+    const bar = document.getElementById('galaxy-travel-bar');
+    if (!txt && !bar) return;
+    const simDays = this.currentSimDays();
+    const remain = travelRemainingDays(travel, simDays);
+    const prog = Math.round(travelProgress(travel, simDays) * 100);
+    if (txt) txt.textContent = `unterwegs … ${prog}% · noch ${remain.toFixed(1)} Tage`;
+    if (bar) bar.style.width = `${prog}%`;
+  }
+
+  /** Prüft die laufende Galaxiereise gegen die globale Uhr; bei Ankunft Systemwechsel. */
+  private checkGalaxyArrival(): boolean {
+    const galaxy = ensureGalaxy(this.state);
+    if (!galaxy.travel) return false;
+    if (this.currentSimDays() + 1e-9 < galaxy.travel.arrivalDay) return false;
+    const arrival = advanceGalaxyTravel(this.state, this.currentSimDays());
+    if (!arrival) return false;
+    // Aktives System hat gewechselt: Welt, Auswahl und 3D-Ansichten synchronisieren.
+    this.world = this.state.world ? deserializeWorld(this.state.world) : null;
+    this.selectedPlanetId = this.state.selectedPlanetId;
+    this.selectedTile = this.state.landingTileIndex ?? null;
+    this.selectedOrbitalId = null;
+    this.selectedColonyOrbitIndex = null;
+    this.hoverPlanetId = null;
+    this.hoverCell = null;
+    this.system3d?.cancelFocus();
+    this.system3d?.clearFocus();
+    this.managementOpen = false;
+    this.selectedBuildingId = null;
+    this.galaxySelectedId = arrival.toId;
+    const newly = arrival.newlyDiscovered
+      .map((id) => galaxyNode(galaxy, id)?.name)
+      .filter((n): n is string => Boolean(n));
+    const lines = [
+      `Ankunft im System ${arrival.node.name} (${arrival.node.star.spectralClass})`,
+      arrival.distanceLy > 0 ? `${arrival.distanceLy.toFixed(1)} Lj` : '',
+      newly.length ? `neu entdeckt: ${newly.join(', ')}` : '',
+    ].filter(Boolean);
+    this.setStatus(`${lines.join(' · ')}.`);
+    if (this.view !== 'galaxy') this.view = 'system';
+    this.refresh();
+    return true;
+  }
+
+  /** Reise zum gewählten (entdeckten) System starten. */
+  private startGalaxyTravelTo(systemId: number): void {
+    const galaxy = ensureGalaxy(this.state);
+    const node = galaxyNode(galaxy, systemId);
+    if (!node) return;
+    const res = startGalaxyTravel(galaxy, systemId, this.currentSimDays());
+    if (!res.ok) {
+      const txt: Record<string, string> = {
+        ALREADY_TRAVELLING: 'Es läuft bereits eine Reise.',
+        UNKNOWN_SYSTEM: 'System ist noch nicht entdeckt.',
+        ALREADY_HERE: 'Du befindest dich bereits in diesem System.',
+        NO_ROUTE: 'Keine Route über entdeckte Systeme gefunden.',
+      };
+      this.setStatus(txt[res.error] ?? res.error);
+      this.refresh();
+      return;
+    }
+    this.galaxySelectedId = systemId;
+    const days = res.travel.arrivalDay - res.travel.departedDay;
+    const route = res.travel.path
+      .map((id) => galaxyNode(galaxy, id)?.name)
+      .filter(Boolean)
+      .join(' → ');
+    this.setStatus(`Reise gestartet: ${route} (${res.travel.distanceLy.toFixed(1)} Lj, ${days.toFixed(1)} Tage).`);
+    // Die globale Uhr muss laufen, damit die Reise fortschreitet.
+    if (this.speedLevel === 0) this.setSpeed(1);
+    this.refresh();
+  }
+
+  /** Doppelklick/Enter auf der Galaxiekarte: aktuelles System öffnen oder Reise starten. */
+  private activateGalaxySystem(systemId: number): void {
+    const galaxy = ensureGalaxy(this.state);
+    const node = galaxyNode(galaxy, systemId);
+    if (!node) return;
+    this.galaxySelectedId = systemId;
+    if (galaxy.travel) {
+      this.setStatus('Reise läuft bereits — Ankunft bei Erreichen des Ziels.');
+      this.refresh();
+      return;
+    }
+    if (systemId === galaxy.currentSystemId) {
+      this.openCurrentGalaxySystem();
+      return;
+    }
+    if (!galaxyDiscovery(galaxy, systemId).discovered) {
+      this.setStatus('System noch unbekannt — zuerst in Reichweite gelangen und scannen.');
+      this.refresh();
+      return;
+    }
+    this.startGalaxyTravelTo(systemId);
+  }
+
+  /** Fokusübergang von der Galaxiekarte ins 3D-Sonnensystem des aktuellen Systems. */
+  private openCurrentGalaxySystem(): void {
+    const galaxy = ensureGalaxy(this.state);
+    if (galaxy.travel) {
+      this.setStatus('Während der Reise ist kein Systemwechsel möglich.');
+      this.refresh();
+      return;
+    }
+    const finish = (): void => {
+      this.view = 'system';
+      this.refresh();
+      this.setStatus(`Sonnensystem ${this.state.system.star.name} geöffnet.`);
+    };
+    if (this.view === 'galaxy' && this.galaxy3d) {
+      const started = this.galaxy3d.zoomToSystem(galaxy.currentSystemId, () => {
+        window.setTimeout(finish, 0);
+      });
+      if (started) {
+        this.setStatus('Fokusübergang ins Sonnensystem …');
+        return;
+      }
+    }
+    finish();
+  }
+
+  /** Kamera auf ein System fokussieren (ohne Systemwechsel). */
+  private focusGalaxySystem(systemId: number): void {
+    const galaxy = ensureGalaxy(this.state);
+    const node = galaxyNode(galaxy, systemId);
+    if (!node) return;
+    this.galaxySelectedId = systemId;
+    if (this.galaxy3d) {
+      this.galaxy3d.zoomToSystem(systemId, () => undefined);
+      this.setStatus(`Fokus auf ${node.name}.`);
+      this.refresh();
+    } else {
+      this.refresh();
     }
   }
 
@@ -2453,10 +2727,136 @@ class App {
   }
 
   private renderPanel(): void {
-    if (this.view === 'system') this.renderSystemPanel();
+    if (this.view === 'galaxy') this.renderGalaxyPanel();
+    else if (this.view === 'system') this.renderSystemPanel();
     else if (this.view === 'orbit') this.renderOrbitPanel();
     else if (this.view === 'world') { this.renderWorldPanel(); this.renderLeftParcelPanel(); }
     else this.renderColonyPanel();
+  }
+
+  private renderGalaxyPanel(): void {
+    const galaxy = ensureGalaxy(this.state);
+    this.ensureGalaxyState();
+    const current = galaxyNode(galaxy, galaxy.currentSystemId);
+    const selId = this.galaxySelectedId;
+    const sel = selId !== null ? galaxyNode(galaxy, selId) : null;
+    const selDisc = sel ? galaxyDiscovery(galaxy, sel.id) : { discovered: false, visited: false };
+    const travel = galaxy.travel;
+    const discoveredCount = galaxy.systems.filter((s) => galaxyDiscovery(galaxy, s.id).discovered).length;
+    const visitedCount = galaxy.systems.filter((s) => galaxyDiscovery(galaxy, s.id).visited).length;
+    const timePerLy = 1 / GALAXY_TRAVEL_SPEED_LY_PER_DAY;
+    let travelHtml = '';
+    if (travel) {
+      const to = galaxyNode(galaxy, travel.toId);
+      const from = galaxyNode(galaxy, travel.fromId);
+      const route = travel.path
+        .map((id) => galaxyNode(galaxy, id)?.name ?? `#${id}`)
+        .join(' → ');
+      const prog = Math.round(travelProgress(travel, this.currentSimDays()) * 100);
+      travelHtml = `
+        <div class="box" style="border-color:var(--accent2)">
+          <h3>🚀 REISE LÄUFT</h3>
+          <p><b>${escapeHtml(from?.name ?? '?')} → ${escapeHtml(to?.name ?? '?')}</b></p>
+          <div class="meter"><div id="galaxy-travel-bar" style="width:${prog}%"></div></div>
+          <p id="galaxy-travel-text">unterwegs … ${prog}% · noch ${travelRemainingDays(travel, this.currentSimDays()).toFixed(1)} Tage</p>
+          <p><small>Route: ${escapeHtml(route)} · ${travel.distanceLy.toFixed(1)} Lj · Tempo ${GALAXY_TRAVEL_SPEED_LY_PER_DAY} Lj/Tag</small></p>
+        </div>`;
+    }
+
+    let selHtml = '';
+    if (sel) {
+      const currentDistance = current ? galaxyDistanceLy(current, sel) : 0;
+      if (!selDisc.discovered) {
+        // Unentdeckte Systeme verraten nur ihre Position, nicht Name/Stern.
+        selHtml = `
+          <h3>Unbekanntes System</h3>
+          <div class="kv">
+            <span class="k">Status</span><span class="v">unbekannt (noch nicht entdeckt)</span>
+            <span class="k">Entfernung</span><span class="v">${currentDistance.toFixed(1)} Lj von hier</span>
+          </div>
+          <p><small>Entdecke das System, indem du in seine Reichweite reist oder ein Nachbarsystem besuchst (Scan-Reichweite ${GALAXY_SCAN_RANGE_LY} Lj).</small></p>`;
+      } else {
+        const home = galaxyNode(galaxy, GALAXY_HOME_ID);
+        const homeDistance = home ? galaxyDistanceLy(home, sel) : 0;
+        const route = sel.id !== galaxy.currentSystemId
+          ? findGalaxyPath(galaxy, galaxy.currentSystemId, sel.id)
+          : null;
+        const routeDays = route ? route.distanceLy * timePerLy : 0;
+        const knownPlanets = sel.id === galaxy.currentSystemId
+          ? this.state.system.planets
+          : this.state.systemStates?.[sel.id]?.system.planets;
+        const stateLabel = selDisc.visited
+          ? 'besucht'
+          : 'entdeckt, nicht besucht';
+        selHtml = `
+          <h3>${escapeHtml(sel.name)} <small style="color:var(--muted)">${escapeHtml(sel.star.spectralClass)}</small></h3>
+          <div class="kv">
+            <span class="k">Status</span><span class="v">${stateLabel}</span>
+            <span class="k">Stern</span><span class="v">${sel.star.tempK} K · ${sel.star.luminosity.toFixed(2)} L☉ · ${sel.star.massSolar.toFixed(2)} M☉</span>
+            <span class="k">Entfernung</span><span class="v">${currentDistance.toFixed(1)} Lj von hier · ${homeDistance.toFixed(1)} Lj von Heimat</span>
+            <span class="k">Koordinaten</span><span class="v">x ${sel.x.toFixed(1)} · y ${sel.y.toFixed(1)} · z ${sel.z.toFixed(1)} Lj</span>
+            ${knownPlanets ? `<span class="k">Planeten</span><span class="v">${knownPlanets.length}${knownPlanets.some((p) => p.landable) ? ' · landbar' : ''}</span>` : ''}
+            ${sel.id !== galaxy.currentSystemId
+              ? `<span class="k">Route</span><span class="v">${route ? `${route.path.length} Systeme · ${route.distanceLy.toFixed(1)} Lj · ${routeDays.toFixed(1)} Tage` : 'keine Verbindung über entdeckte Systeme'}</span>`
+              : ''}
+          </div>
+          ${sel.id !== galaxy.currentSystemId && !travel
+            ? `<div class="row" style="margin-top:8px"><button id="btn-galaxy-travel" class="primary" ${route ? '' : 'disabled'}>🚀 Reise starten (${routeDays.toFixed(1)} Tage)</button></div>`
+            : ''}
+          ${sel.id === galaxy.currentSystemId && !travel
+            ? `<div class="row" style="margin-top:8px"><button id="btn-galaxy-open" class="primary">🪐 Sonnensystem öffnen</button></div>`
+            : ''}
+          ${sel.id !== galaxy.currentSystemId && travel
+            ? '<p><small>Während einer laufenden Reise sind keine weiteren Reisen möglich.</small></p>'
+            : ''}`;
+      }
+    }
+
+    const html = `
+      <div class="galaxy-panel">
+      <h2>🌌 Galaxie</h2>
+      <div class="kv">
+        <span class="k">Galaxie-Seed</span><span class="v">${escapeHtml(galaxy.seed)}</span>
+        <span class="k">Standort</span><span class="v">${escapeHtml(current?.name ?? '—')}${travel ? ' (Reise läuft)' : ''}</span>
+        <span class="k">Systeme</span><span class="v">${galaxy.systems.length} · entdeckt ${discoveredCount} · besucht ${visitedCount}</span>
+      </div>
+      <p><small>3D-Karte: Ziehen = schwenken, Mausrad = zoomen, Klick = System auswählen, Doppelklick = Reise starten bzw. Sonnensystem öffnen. Sterne sind echte 3D-Kugeln (Three.js); unbekannte Systeme erscheinen blass.</small></p>
+      ${travelHtml}
+      ${selHtml}
+      <h3>Darstellung</h3>
+      <label style="display:block;margin:4px 0"><input id="chk-galaxy-labels" type="checkbox" ${this.galaxyShowLabels ? 'checked' : ''} /> Systemnamen anzeigen</label>
+      <div class="row"><button id="btn-galaxy-focus">🎯 Fokus auf Auswahl</button><button id="btn-galaxy-reset">Ansicht zurücksetzen</button></div>
+      <h3>Erforschung</h3>
+      <p><small>Besuche neue Systeme, um Nachbarsysteme und Systeme in Scan-Reichweite (${GALAXY_SCAN_RANGE_LY} Lj) zu entdecken. Reisen sind nur zu entdeckten Systemen über Hyperraum-Verbindungen möglich; nicht aktive Systeme laufen mit der globalen Uhr weiter. Volle Systeme/Welten entstehen erst beim Besuch (Lazy Generation).</small></p>
+      <div class="legend"><span class="sw" style="background:#ffb454"></span><span>Aktuelles System</span></div>
+      <div class="legend"><span class="sw" style="background:#57c7ff"></span><span>Auswahl</span></div>
+      <div class="legend"><span class="sw" style="background:#5f6f8c"></span><span>Unbekannt</span></div>
+      </div>
+    `;
+    el<HTMLDivElement>('panel-content').innerHTML = html;
+
+    document.getElementById('btn-galaxy-open')?.addEventListener('click', () => this.openCurrentGalaxySystem());
+    document.getElementById('btn-galaxy-travel')?.addEventListener('click', () => {
+      if (this.galaxySelectedId !== null) this.startGalaxyTravelTo(this.galaxySelectedId);
+    });
+    document.getElementById('btn-galaxy-focus')?.addEventListener('click', () => {
+      if (this.galaxySelectedId !== null) this.focusGalaxySystem(this.galaxySelectedId);
+    });
+    document.getElementById('btn-galaxy-reset')?.addEventListener('click', () => {
+      this.galaxy3d?.resetView();
+      if (!this.galaxy3d) {
+        this.galaxySelectedId = galaxy.currentSystemId;
+        this.refresh();
+      } else {
+        this.draw();
+      }
+    });
+    const labelsChk = document.getElementById('chk-galaxy-labels') as HTMLInputElement | null;
+    labelsChk?.addEventListener('change', () => {
+      this.galaxyShowLabels = labelsChk.checked;
+      this.galaxy3d?.setDisplayOptions({ showLabels: this.galaxyShowLabels });
+      this.draw();
+    });
   }
 
   private renderSystemPanel(): void {
@@ -2470,9 +2870,9 @@ class App {
         <span class="k">Planeten</span><span class="v">${sys.planets.length}</span>
         <span class="k">Monde gesamt</span><span class="v">${sys.planets.reduce((a, p) => a + p.moons.length, 0)}</span>
       </div>
-      <h3>Neues System</h3>
+      <h3>Neues System / neue Galaxie</h3>
       <div class="row"><input id="seed-input" type="text" value="${this.state.systemSeed}" /><button id="btn-new-system">Erzeugen</button></div>
-      <p>Seed eingeben und ein deterministisches System erzeugen. Planeten anklicken (Ansicht fokussiert), dann mit dem Mausrad heranzoomen — herauszoomen führt zurück ins Sonnensystem.<br>Test-Seed <b>ALLE-TYPEN</b> erzeugt alle sechs Planetentypen.</p>
+      <p>Seed eingeben und einen neuen Spielstand (Heimatsystem + Galaxie) erzeugen. Planeten anklicken (Ansicht fokussiert), dann mit dem Mausrad heranzoomen — herauszoomen führt zurück ins Sonnensystem.<br>Test-Seed <b>ALLE-TYPEN</b> erzeugt alle sechs Planetentypen.</p>
       <h3>Darstellung</h3>
       <label style="display:block;margin:4px 0"><input id="chk-system-labels" type="checkbox" ${this.systemShowLabels ? 'checked' : ''} /> Labels anzeigen</label>
       <label style="display:block;margin:4px 0"><input id="chk-system-orbits" type="checkbox" ${this.systemShowOrbits ? 'checked' : ''} /> Bahnen anzeigen</label>
@@ -2528,6 +2928,8 @@ class App {
       this.pendingHeightMap = null;
       this.selectedPlanetId = null;
       this.selectedTile = null;
+      this.galaxySelectedId = ensureGalaxy(this.state).currentSystemId;
+      this.galaxyHoverId = null;
       this.view = 'system';
       this.stopAutoplay();
       this.setStatus(`Sonnensystem „${this.state.system.star.name}" erzeugt (Seed ${seed}).`);

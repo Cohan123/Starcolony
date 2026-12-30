@@ -40,6 +40,25 @@ deterministisch nachberechnet:
   simulierte Standardtage seit Spielbeginn, seit Phase 1; fehlt oder
   ungültig → aus dem höchsten Kolonien-Tick abgeleitet, damit alte
   Spielstände nicht neu starten). Neue Spiele starten bei `{ days: 0 }`.
+- `galaxy`: Galaxie (Phase 2) mit `seed`, `systems` (48 leichte Knoten:
+  `id`, `name`, `seed`, `x`/`y`/`z` in Lj, `star`-Übersicht), `links`
+  (`{a,b}`), `discovery` (`Record<id,{discovered,visited}>`),
+  `currentSystemId` und `travel` (`fromId`, `toId`, `path`, `distanceLy`,
+  `departedDay`, `arrivalDay`) oder `null`. Fehlt sie, wird sie beim Laden
+  deterministisch aus `systemSeed` erzeugt (Heimatsystem = bisheriges System,
+  alle anderen unentdeckt); unbekannte/fehlende Discovery-Einträge werden
+  sicher ergänzt. Laufende Reisen werden nur übernommen, wenn Ziel entdeckt,
+  Pfad gültig und Zeiten endlich sind.
+- `systemStates`: gespeicherte Zustände weiterer besuchter Systeme
+  (`Record<System-ID, SystemStateRecord>` mit `system`, `selectedPlanetId`,
+  `worldPlanetId`, `world`, `colonies`, `shipments`, `orbitalStructures`,
+  `nextOrbitalId`, `activeColonyIndex`). Das aktive System steht weiterhin in
+  den Top-Level-Feldern; Einträge für das aktive System werden beim Laden
+  verworfen. Fehlt das Feld → `{}`; volle Systeme/Welten anderer Systeme
+  werden erst beim Besuch lazy erzeugt.
+- `worldPlanetId`: Planet, dessen Oberfläche in `world` geladen ist (Phase 2,
+  für Planetentyp/Tick gespeicherter Systeme). Fehlt es → aus
+  `world.seedRaw` (`:planet:<id>`) oder `selectedPlanetId` abgeleitet.
 - Kolonieinterne optionale Felder (u. a. `stock`, `routing`, `zones`,
   `rails`, `research`, `emergencyRationing`, lokale Ökologiefelder) werden in
   `deserializeGame`/`ensureLocalEcology` migriert oder mit Defaults ergänzt.
@@ -58,6 +77,13 @@ deterministisch nachberechnet:
 5. **Globale Zeit (Phase 1):** Fehlendes/ungültiges `simTime` wird beim Laden
    über `normalizeSimulationTime` aus dem größten `colony.tick` abgeleitet
    (Fallback, bereits gespielte Tage werden nicht erneut durchgetickt).
+6. **Galaxie & Mehrsystem (Phase 2):** Fehlende/defekte `galaxy` wird über
+   `normalizeGalaxy` aus `systemSeed` aufgebaut (Heimatsystem-ID 0 =
+   bisheriges System, entdeckt/besucht + Umgebung gescannt; übrige 47 Systeme
+   unentdeckt). Fehlende `systemStates` → `{}`; gespeicherte Systeme werden
+   normalisiert (Sendungen/aktive Kolonie/Ökologie). `systemSeed` des aktiven
+   Systems wird mit dem Seed des aktiven Galaxieknotens synchronisiert.
+   `worldPlanetId` wird aus dem Welt-Seed abgeleitet, falls es fehlt.
 
 ## Regeln für neue Felder
 

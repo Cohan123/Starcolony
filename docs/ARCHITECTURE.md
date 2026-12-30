@@ -30,6 +30,7 @@ Damit spätere Phasen nicht ineinander wachsen, gelten feste Zuständigkeiten:
 | **Welt** | Deterministische Erzeugung und Schichten der Planetenoberfläche (DF-Kern, Rejection, Biome, Hydrologie, Regionen, POIs, lokale Ökologie). Keine Spielzeit, kein UI-Zustand. | `src/worldgen/*`, `src/local/*`, `src/planet/*` |
 | **Kolonie** | Gebäude, Zonen, Personal, Produktion, Energie, Nahrung, Forschung; Zustandstransition ausschließlich über `tickColony`/`developZones` pro Tag. | `src/colony/*` |
 | **Verkehr** | Warensendungen und Tor-Routen zwischen Kolonien sowie orbitale Strukturen/Nachschub; wird vom Tages-Scheduler vor den Kolonien getickt. | `src/planet/planetNetwork.ts`, `src/orbit/orbital.ts` |
+| **Galaxie** | Deterministische Galaxie (Seed, Positionen, Links, Entdeckung), Routen-/Reisezeitberechnung, Mehrsystem-Sitzung (Stash/Restore, Lazy-Generierung, Ankunft über globale Uhr). Reine Mathematik ohne UI; gespeicherte Systeme ticken im Tages-Scheduler mit. | `src/galaxy/galaxy.ts`, `src/galaxy/galaxySession.ts` |
 | **Ereignisse** | Planetentypische Ereignisse, POI-Interaktionen und Chronik (ab Phase 3/10). Sie lesen Zeit/Welt und wirken über klar definierte Hooks auf Kolonien/Verkehr. | später `src/events/*`, `src/history/*` |
 | **Darstellung** | Canvas-/Three.js-Ansichten und Panels; rein lesend gegenüber Simulation, Eingaben werden über `src/main.ts` an die Kernmodule delegiert. | `src/ui/*`, `src/main.ts` |
 
@@ -61,6 +62,38 @@ Damit spätere Phasen nicht ineinander wachsen, gelten feste Zuständigkeiten:
 - **Alt-Save-Migration:** Fehlt `simTime`, wird es beim Laden auf den
   höchsten `colony.tick` gesetzt (bereits gespielte Tage werden nicht
   erneut durchgetickt).
+
+## Galaxie & Mehrsystem-Sitzung (Phase 2)
+
+- **Entscheidung Detailgrad:** 48 Systeme (4 Spiralarme, Radius 360 Lj,
+  Mindestabstand 26 Lj, Link-Reichweite 140 Lj, Scan 85 Lj, Reise 2,5 Lj/Tag).
+  Systeme existieren zunächst als leichte Knoten (Position + Sternübersicht
+  via `generateStarSummary`, die exakt dieselben RNG-Züge wie
+  `generateStarSystem` nutzt). Volle Sternsysteme, Welten und Kolonien
+  entstehen **lazy** beim Besuch (`enterGalaxySystem`/`advanceGalaxyTravel`)
+  und werden in `GameState.systemStates` gespeichert; ferne Systeme bleiben
+  abstrahiert.
+- **Determinismus:** Galaxie-Positionen/Links nutzen eigene Fork-Streams
+  (`${seed}:galaxy:positions`, `hashStringToUint32`), System-Seeds sind
+  `${galaxySeed}:sys:${id}` (Heimatsystem-ID 0 = Start-Seed). Kein
+  `Math.random`, kein `Date.now` in Galaxie-Modulen.
+- **Entdeckung & Reisen:** Start deckt das Heimatsystem, alle direkten Links
+  und Systeme in Scan-Reichweite auf. `findGalaxyPath` (Dijkstra) routet nur
+  über entdeckte Systeme; `startGalaxyTravel` erlaubt nur entdeckte Ziele und
+  speichert Route/Abflug-/Ankunfts-Simulationszeit. `advanceGalaxyTravel`
+  prüft die Ankunft gegen `simTime.days` (in `main.ts` bei jedem Uhrschritt
+  und bei „Nächster Tag“) und wechselt dann das aktive System (Stash des
+  alten Systems inkl. Welt/Kolonien/Sendungen/Orbit, Restore oder Lazy-
+  Erzeugung des Ziels). Während einer Reise ist kein Systemwechsel möglich.
+- **Weiterlauf gespeicherter Systeme:** `tickStoredSystemsDay` tickt nicht
+  aktive Systeme einmal pro Tagesgrenze (Handel, `tickColony`,
+  `developZones`, Orbit-Stationen) deterministisch mit der globalen Uhr.
+  Aktive Top-Level-Felder (`systemSeed`, `system`, `world`, `colonies`, …)
+  bleiben das aktuelle System; `galaxy`, `systemStates`, `worldPlanetId` sind
+  additive optionale Felder.
+- **Darstellung:** `src/ui/galaxyView3d.ts` (Three.js: 3D-Sternkugeln, Glow-
+  Sprites, Links, HTML-Labels, Pan/Zoom, Auswahlringe, Route/Schiff,
+  Fokusübergang) mit 2D-Fallback `src/ui/galaxyView.ts`. UI-Texte deutsch.
 
 ## Save-Schema & Migrationen
 

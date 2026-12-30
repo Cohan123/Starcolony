@@ -20,6 +20,7 @@ import {
 } from '../worldgen/regions';
 import { generatePois, type WorldPoi } from '../worldgen/pois';
 import { newSimulationTime, normalizeSimulationTime, type SimulationTime } from '../time/simulationClock';
+import { createGalaxy, normalizeGalaxy, type Galaxy } from '../galaxy/galaxy';
 
 export interface SerializedWorld {
   params: WorldGenParams;
@@ -57,13 +58,34 @@ export interface ColonyRecord {
   colony: ColonyState;
 }
 
+/** Persistenter Zustand eines (nicht aktiven) Sonnensystems (Phase 2). */
+export interface SystemStateRecord {
+  system: StarSystem;
+  selectedPlanetId: number | null;
+  /** Planet, dessen Welt in `world` geladen ist (für Planetentyp beim Tick). */
+  worldPlanetId?: number | null;
+  world: SerializedWorld | null;
+  colonies: ColonyRecord[];
+  shipments?: Shipment[];
+  orbitalStructures?: Record<number, OrbitalStructure[]>;
+  nextOrbitalId?: number;
+  activeColonyIndex: number | null;
+}
+
 export interface GameState {
   version: 1;
+  /** Seed des aktiven Sonnensystems (im Heimatsystem = Galaxie-/Start-Seed). */
   systemSeed: string;
   system: StarSystem;
   selectedPlanetId: number | null;
   /** Globale Simulationszeit (Phase 1); fehlt in Altständen → Migration aus Kolonien. */
   simTime?: SimulationTime;
+  /** Galaxie (Phase 2): Positionen, Links, Entdeckung, Reise; Alt-Save → aus systemSeed. */
+  galaxy?: Galaxy;
+  /** Zustände weiterer besuchter Systeme (Schlüssel = System-ID); aktives System steht oben. */
+  systemStates?: Record<number, SystemStateRecord>;
+  /** Planet, dessen Oberfläche gerade in `world` geladen ist (Phase 2, optional). */
+  worldPlanetId?: number | null;
   world: SerializedWorld | null;
   /** Alle gegründeten Kolonien dieser Welt (persistent, mehrere möglich). */
   colonies: ColonyRecord[];
@@ -96,6 +118,9 @@ export function newGame(systemSeed: string): GameState {
     system: generateStarSystem(systemSeed),
     selectedPlanetId: null,
     simTime: newSimulationTime(0),
+    galaxy: createGalaxy(systemSeed),
+    systemStates: {},
+    worldPlanetId: null,
     world: null,
     colonies: [],
     shipments: [],
@@ -183,6 +208,7 @@ export function enterPlanet(
   const planet = state.system.planets.find((p) => p.id === planetId);
   if (!planet) throw new Error(`Planet ${planetId} existiert nicht`);
   state.selectedPlanetId = planetId;
+  state.worldPlanetId = planetId;
   const params = planetToWorldParams(planet);
   const seedRaw = planetSeedString(state.systemSeed, planetId);
   const world = generateWorld(params, seedRaw, options);
@@ -258,6 +284,30 @@ export function deserializeGame(json: string): GameState {
   // (bereits gespielte Tage werden nicht erneut durchgetickt).
   const maxColonyTick = parsed.colonies.reduce((m, c) => Math.max(m, c.colony?.tick ?? 0), 0);
   parsed.simTime = normalizeSimulationTime(parsed.simTime, maxColonyTick);
+  // Phase 2: Galaxie vervollständigen (Alt-Save ohne Galaxie → aus systemSeed)
+  // und gespeicherte Zustände anderer Systeme normalisieren.
+  parsed.galaxy = normalizeGalaxy(parsed.galaxy, parsed.systemSeed);
+  const activeGalaxyNode = parsed.galaxy.systems.find((s) => s.id === parsed.galaxy!.currentSystemId);
+  if (activeGalaxyNode) parsed.systemSeed = activeGalaxyNode.seed;
+  const systemStates: Record<number, SystemStateRecord> = {};
+  if (parsed.systemStates && typeof parsed.systemStates === 'object') {
+    for (const [key, rawRec] of Object.entries(parsed.systemStates)) {
+      const id = Number(key);
+      const rec = rawRec as SystemStateRecord | null;
+      if (!Number.isFinite(id) || id === parsed.galaxy.currentSystemId || !rec || !rec.system || !Array.isArray(rec.colonies)) continue;
+      rec.shipments ??= [];
+      rec.activeColonyIndex ??= null;
+      rec.selectedPlanetId ??= null;
+      rec.worldPlanetId ??= rec.selectedPlanetId ?? null;
+      for (const c of rec.colonies) ensureLocalEcology(c.local);
+      systemStates[id] = rec;
+    }
+  }
+  parsed.systemStates = systemStates;
+  if (parsed.worldPlanetId === undefined) {
+    const m = parsed.world?.seedRaw?.match(/^.*:planet:(\d+)$/);
+    parsed.worldPlanetId = m ? Number(m[1]) : (parsed.selectedPlanetId ?? null);
+  }
   syncLegacyFields(parsed);
   return parsed;
 }
