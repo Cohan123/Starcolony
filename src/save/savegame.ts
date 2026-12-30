@@ -5,14 +5,20 @@
  */
 import { generateStarSystem, type StarSystem } from '../system/starSystem';
 import { planetToWorldParams, planetSeedString } from '../planet/planetAdapter';
-import { generateWorld, recomputeWorldStats, type GeneratedWorld } from '../worldgen/generator';
+import { generateWorld, recomputeWorldStats, type GeneratedWorld, type GenerateOptions } from '../worldgen/generator';
 import type { WorldGenParams } from '../worldgen/params';
 import type { FieldMaps } from '../worldgen/fields';
 import type { LocalMap } from '../local/localMap';
 import { expandLandingTile } from '../local/localMap';
+import { ensureLocalEcology } from '../local/ecology';
 import { newColony, type ColonyState } from '../colony/simulation';
-import { refreshPlanetNetwork } from '../planet/planetNetwork';
+import { refreshPlanetNetwork, type Shipment } from '../planet/planetNetwork';
 import type { OrbitalStructure } from '../orbit/orbital';
+import {
+  generateRegions, serializeRegionLayer, deserializeRegionLayer,
+  type SerializedRegionLayer,
+} from '../worldgen/regions';
+import { generatePois, type WorldPoi } from '../worldgen/pois';
 
 export interface SerializedWorld {
   params: WorldGenParams;
@@ -37,6 +43,10 @@ export interface SerializedWorld {
   otherCaves: number[];
   attempts: number;
   rejectionLog: string[];
+  /** Benannte Regionen (Phase 3); fehlt in Altständen und wird beim Laden nachberechnet. */
+  regions?: SerializedRegionLayer;
+  /** POIs (Phase 4); fehlt in Altständen und wird beim Laden nachberechnet. */
+  pois?: WorldPoi[];
 }
 
 export interface ColonyRecord {
@@ -54,6 +64,8 @@ export interface GameState {
   world: SerializedWorld | null;
   /** Alle gegründeten Kolonien dieser Welt (persistent, mehrere möglich). */
   colonies: ColonyRecord[];
+  /** Laufende Warensendungen zwischen den Kolonien dieser Welt (Alt-Stände: leer). */
+  shipments?: Shipment[];
   /** Orbitale Infrastruktur je Planet-ID (Experiment, s. orbit/orbital.ts). */
   orbitalStructures?: Record<number, OrbitalStructure[]>;
   nextOrbitalId?: number;
@@ -82,6 +94,7 @@ export function newGame(systemSeed: string): GameState {
     selectedPlanetId: null,
     world: null,
     colonies: [],
+    shipments: [],
     activeColonyIndex: null,
     landingTileIndex: null,
     local: null,
@@ -112,6 +125,8 @@ export function serializeWorld(w: GeneratedWorld, seedRaw: string): SerializedWo
     otherCaves: w.otherCaves,
     attempts: w.attempts,
     rejectionLog: [...w.rejectionLog],
+    ...(w.regions ? { regions: serializeRegionLayer(w.regions) } : {}),
+    ...(w.pois ? { pois: w.pois.map((p) => ({ ...p })) } : {}),
   };
 }
 
@@ -142,7 +157,12 @@ export function deserializeWorld(s: SerializedWorld): GeneratedWorld {
     attempts: s.attempts,
     rejectionLog: s.rejectionLog as GeneratedWorld['rejectionLog'],
   };
-  return { ...world, stats: recomputeWorldStats(world) };
+  const stats = recomputeWorldStats(world);
+  const full: GeneratedWorld = { ...world, stats };
+  // Altstände ohne Regionen/POIs: deterministisch aus dem Seed nachberechnen.
+  full.regions = s.regions ? deserializeRegionLayer(s.regions) : generateRegions(full);
+  full.pois = s.pois ? s.pois.map((p) => ({ ...p })) : generatePois(full, full.regions);
+  return full;
 }
 
 /**
@@ -151,18 +171,24 @@ export function deserializeWorld(s: SerializedWorld): GeneratedWorld {
  * (gleicher Seed → gleiche Welt); bei anderem Planeten startet die Liste
  * neu (Kolonien gehören zur Welt, in der sie gegründet wurden).
  */
-export function enterPlanet(state: GameState, planetId: number): GeneratedWorld {
+export function enterPlanet(
+  state: GameState,
+  planetId: number,
+  options?: GenerateOptions,
+): GeneratedWorld {
   const planet = state.system.planets.find((p) => p.id === planetId);
   if (!planet) throw new Error(`Planet ${planetId} existiert nicht`);
   state.selectedPlanetId = planetId;
   const params = planetToWorldParams(planet);
   const seedRaw = planetSeedString(state.systemSeed, planetId);
-  const world = generateWorld(params, seedRaw);
+  const world = generateWorld(params, seedRaw, options);
   const newWorld = serializeWorld(world, seedRaw);
-  const sameWorld = state.world?.seedRaw === newWorld.seedRaw;
+  // Höhenkarten-Import ändert das Terrain trotz gleichem Seed → neue Welt.
+  const sameWorld = !options?.heightMap && state.world?.seedRaw === newWorld.seedRaw;
   state.world = newWorld;
   if (!sameWorld) {
     state.colonies = [];
+    state.shipments = [];
     state.activeColonyIndex = null;
   } else if (!state.colonies.some((c) => c.tileIndex === state.activeColonyIndex)) {
     // aktiver Zeiger bleibt gültig (Index-basiert), nichts zu tun
@@ -211,6 +237,7 @@ export function deserializeGame(json: string): GameState {
   if (parsed.version !== 1) throw new Error(`Unbekannte Speicher-Version: ${(parsed as { version?: unknown }).version}`);
   if (!parsed.systemSeed || !parsed.system) throw new Error('Ungültiger Spielstand: System fehlt');
   if (!Array.isArray(parsed.colonies)) parsed.colonies = [];
+  if (!Array.isArray(parsed.shipments)) parsed.shipments = [];
   if (parsed.activeColonyIndex === undefined) parsed.activeColonyIndex = null;
   // v1-Einkolonien-Stand migrieren: legacy-Felder -> colonies[0].
   if (!parsed.colonies.length && parsed.local && parsed.colony && typeof parsed.landingTileIndex === 'number') {
@@ -221,6 +248,8 @@ export function deserializeGame(json: string): GameState {
     }];
     parsed.activeColonyIndex = 0;
   }
+  // Alt-Stände ohne Ökologie-Felder: lokal deterministisch nachberechnen.
+  for (const c of parsed.colonies) ensureLocalEcology(c.local);
   syncLegacyFields(parsed);
   return parsed;
 }

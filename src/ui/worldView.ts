@@ -4,6 +4,7 @@ import { drawTerrainTiles, stackForBiome, WATER_STACK, biomeBaseColor } from './
 import { GridCamera } from './camera';
 import { planetRoutes, routeSeed, type PlanetColony } from '../planet/planetNetwork';
 import { shuttlePose } from './vehicles';
+import { POI_COLORS } from '../worldgen/poiDefs';
 
 export type HydrologyOverlay = 'off' | 'accumulation' | 'network' | 'flow';
 
@@ -19,6 +20,10 @@ export interface WorldViewState {
   showColonies?: boolean;
   /** Filter: Handelsrouten anzeigen (Default an). */
   showRoutes?: boolean;
+  /** Filter: benannte Regionen (Grenzen + Namen) anzeigen (Default aus). */
+  showRegions?: boolean;
+  /** Filter: POI-Marker anzeigen (Default an). */
+  showPois?: boolean;
   /** Tile der gegründeten Kolonie (Symbol auf der Karte) oder null. */
   colonyTile: number | null;
   /** Alle Kolonien des Spielstands (Routen + Torstationen). */
@@ -180,6 +185,96 @@ export class WorldView {
       }
       if (hy?.lavaFlows?.some((v) => v)) {
         this.drawRiverLines(ctx, world, () => 'rgba(255,110,40,0.95)', hy.lavaFlows);
+      }
+    }
+    // Phase 3: Regionen-Overlay (Grenzlinien + Namenslabel ab ausreichendem Zoom).
+    if (state.showRegions && world.regions) {
+      const layer = world.regions;
+      const palette = ['#f472b6', '#fb923c', '#facc15', '#4ade80', '#38bdf8', '#a78bfa', '#f87171', '#2dd4bf'];
+      ctx.lineWidth = this.cell >= 5 ? 2 : 1;
+      ctx.beginPath();
+      for (let i = 0; i < w * h; i++) {
+        const r = layer.regionOfTile[i];
+        if (r < 0) continue;
+        const x = i % w, y = Math.floor(i / w);
+        const px = this.offX + x * this.cell;
+        const py = this.offY + y * this.cell;
+        if (x < w - 1 && layer.regionOfTile[i + 1] !== r) {
+          ctx.moveTo(px + this.cell, py);
+          ctx.lineTo(px + this.cell, py + this.cell);
+        }
+        if (y < h - 1 && layer.regionOfTile[i + w] !== r) {
+          ctx.moveTo(px, py + this.cell);
+          ctx.lineTo(px + this.cell, py + this.cell);
+        }
+      }
+      ctx.strokeStyle = 'rgba(10,15,28,0.65)';
+      ctx.lineWidth = this.cell >= 5 ? 3.5 : 2;
+      ctx.stroke();
+      ctx.lineWidth = this.cell >= 5 ? 1.5 : 1;
+      ctx.strokeStyle = 'rgba(255,255,255,0.72)';
+      ctx.stroke();
+      // Farbige Regionspunkte als Orientierung auch bei kleinem Zoom.
+      for (const region of layer.regions) {
+        const cx = this.offX + (region.centre.x + 0.5) * this.cell;
+        const cy = this.offY + (region.centre.y + 0.5) * this.cell;
+        ctx.fillStyle = palette[region.id % palette.length];
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(1.5, this.cell * 0.18), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (this.cell >= 18) {
+        ctx.font = 'bold 11px sans-serif';
+        ctx.textAlign = 'center';
+        for (const region of layer.regions) {
+          const cx = this.offX + (region.centre.x + 0.5) * this.cell;
+          const cy = this.offY + (region.centre.y + 0.5) * this.cell - Math.max(3, this.cell * 0.3);
+          ctx.fillStyle = 'rgba(0,0,0,0.75)';
+          ctx.fillText(region.name, cx + 1, cy + 1);
+          ctx.fillStyle = palette[region.id % palette.length];
+          ctx.fillText(region.name, cx, cy);
+        }
+        ctx.textAlign = 'left';
+      }
+      ctx.lineWidth = 1;
+    }
+    // Phase 4: dezente POI-Marker je Typ (Details im Tile-Info-Panel).
+    if (state.showPois !== false && world.pois?.length) {
+      for (const poi of world.pois) {
+        const cx = this.offX + (poi.x + 0.5) * this.cell;
+        const cy = this.offY + (poi.y + 0.5) * this.cell;
+        const r = Math.max(2, this.cell * 0.32);
+        ctx.fillStyle = POI_COLORS[poi.kind];
+        ctx.strokeStyle = 'rgba(8,12,22,0.85)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        if (poi.kind === 'CAMP') {
+          ctx.moveTo(cx, cy - r);
+          ctx.lineTo(cx + r, cy + r * 0.8);
+          ctx.lineTo(cx - r, cy + r * 0.8);
+          ctx.closePath();
+        } else if (poi.kind === 'RESOURCE_OUTPOST') {
+          ctx.moveTo(cx, cy - r);
+          ctx.lineTo(cx + r, cy);
+          ctx.lineTo(cx, cy + r);
+          ctx.lineTo(cx - r, cy);
+          ctx.closePath();
+        } else if (poi.kind === 'LANDMARK') {
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        } else {
+          ctx.rect(cx - r, cy - r, r * 2, r * 2);
+        }
+        ctx.fill();
+        ctx.stroke();
+        if (this.cell >= 22 && poi.kind === 'LANDMARK') {
+          ctx.font = '10px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = 'rgba(0,0,0,0.7)';
+          ctx.fillText(poi.name, cx + 1, cy - r - 3);
+          ctx.fillStyle = POI_COLORS[poi.kind];
+          ctx.fillText(poi.name, cx, cy - r - 4);
+          ctx.textAlign = 'left';
+        }
       }
     }
     // Vulkane (orange) und Peaks (weiß) — nur wenn Zellen groß genug sind.

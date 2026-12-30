@@ -15,7 +15,11 @@
  * `ColonyState.planetNetwork` für den Handels-Tick.
  */
 import type { ColonyState } from '../colony/simulation';
-import { colonyDisplayName, roadList, storageCapacity, routingOf, hasStaffedLogisticsHub, DEFAULT_ROUTING, type RoutingPolicy } from '../colony/simulation';
+import {
+  colonyDisplayName, roadList, storageCapacity, getStock, setStock,
+  canExportResource, canImportResource, hasStaffedLogisticsHub,
+  TRADE_RESOURCES, type TradeResource,
+} from '../colony/simulation';
 import type { LocalMap } from '../local/localMap';
 import { hashTick } from '../colony/simulation';
 
@@ -150,131 +154,278 @@ function colonises(list: Array<{ local: LocalMap | null; colony: ColonyState | n
   return list.filter((e) => e.local !== null);
 }
 
-export interface TradeFlow {
-  fromColony: number;
-  toColony: number;
-  ore: number;
-  goods: number;
-  food: number;
+/** Laufende Warensendung zwischen zwei Kolonien (über tileIndex identifiziert). */
+export interface Shipment {
+  id: number;
+  fromTile: number;
+  toTile: number;
+  resource: TradeResource;
+  amount: number;
+  daysRemaining: number;
+}
+
+/** Sollbestand je Ware (Ziel der Versorgung) — Konstanten an einer Stelle. */
+export const TRADE_TARGET_ORE = 50;
+export const TRADE_TARGET_GOODS = 20;
+export const TRADE_TARGET_FOOD_PER_POP = 5;
+export const TRADE_TARGET_OTHER = 10;
+
+/** Versandmenge je Sender, Ware und Tag (Basis); besetztes Logistikzentrum verdoppelt. */
+export const SHIPMENT_AMOUNT_ORE = 4;
+export const SHIPMENT_AMOUNT_GOODS = 3;
+export const SHIPMENT_AMOUNT_FOOD = 4;
+export const SHIPMENT_AMOUNT_OTHER = 2;
+/** Kacheln pro Tag: Laufzeit = max(1, ceil(Kachelabstand / 8)) Tage. */
+export const SHIPMENT_TILES_PER_DAY = 8;
+
+export function targetStockOf(c: ColonyState, resource: TradeResource): number {
+  if (resource === 'ore') return TRADE_TARGET_ORE;
+  if (resource === 'goods') return TRADE_TARGET_GOODS;
+  if (resource === 'food') return TRADE_TARGET_FOOD_PER_POP * c.population;
+  return TRADE_TARGET_OTHER;
+}
+
+export function shipmentAmountPerDay(c: ColonyState, resource: TradeResource): number {
+  const base = resource === 'ore' ? SHIPMENT_AMOUNT_ORE
+    : resource === 'goods' ? SHIPMENT_AMOUNT_GOODS
+    : resource === 'food' ? SHIPMENT_AMOUNT_FOOD
+    : SHIPMENT_AMOUNT_OTHER;
+  return hasStaffedLogisticsHub(c) ? base * 2 : base;
+}
+
+/** Laufzeit in Tagen aus dem Kachelabstand (parentTileX/parentTileY). */
+export function shipmentTravelDays(from: { tileX: number; tileY: number }, to: { tileX: number; tileY: number }): number {
+  const distance = Math.hypot(to.tileX - from.tileX, to.tileY - from.tileY);
+  return Math.max(1, Math.ceil(distance / SHIPMENT_TILES_PER_DAY));
+}
+
+/** Kolonie für die Transportplanung: Karte (Tor/Koordinaten) + Zustand. */
+export interface TradeColony {
+  local: LocalMap;
+  colony: ColonyState;
+}
+
+interface TradeNodeInfo {
+  tileIndex: number;
+  tileX: number;
+  tileY: number;
+  gate: boolean;
+  colony: ColonyState;
+}
+
+function hasGate(local: LocalMap, colony: ColonyState): boolean {
+  const roads = colony.roads ?? [];
+  return roads.some((r) => r.x === 0 || r.y === 0 || r.x === local.width - 1 || r.y === local.height - 1);
+}
+
+function tradeNodeInfo(node: TradeColony): TradeNodeInfo {
+  const { local, colony } = node;
+  return {
+    tileIndex: local.parentTileIndex,
+    tileX: local.parentTileX,
+    tileY: local.parentTileY,
+    gate: hasGate(local, colony),
+    colony,
+  };
+}
+
+export interface PlannedShipment {
+  fromTile: number;
+  toTile: number;
+  resource: TradeResource;
+  amount: number;
+  daysRemaining: number;
 }
 
 /**
- * Versorgungs-Handel zwischen allen Tor-Kolonien (vor dem Tick aufrufen):
- * Jeder Tag fließt Erz von Überschuss- zu Mangel-Kolonien und Güter in
- * Gegenrichtung — gedeckelt, deterministisch (Hash aus Tick + Kolonie-Seed).
- * Mengen: Erz bis 4/Tag je Route, Güter bis 3/Tag je Route, Nahrung bis
- * 4/Tag je Route (mit besetztem Logistikzentrum jeweils ×2); nur was der
- * Sender hat (Erz ≥ 4, Güter > 20; Nahrung nur oberhalb eines 5-Tage-
- * Puffers des eigenen Verbrauchs — die eigene Versorgung wird nie gefährdet).
- * Mutation der ColonyStates inklusive Lager-Deckel.
+ * Reine Planung (deterministisch, ohne Mutation): berechnet aus dem Stand zu
+ * Tagesbeginn alle neuen Sendungen. Angebot = Bestand − Soll; Bedarf =
+ * Soll − Bestand − bereits zu dieser Kolonie unterwegs. Größter Bedarf zuerst,
+ * bei Gleichstand kleinerer tileIndex; Versand nur mit Tor bei Sender und
+ * Empfänger und je Sender/Ware/Tag gedeckelt.
  */
-export function applyPlanetTrade(
-  colonies: ColonyState[], tick: number,
-): { flows: TradeFlow[]; perColonyOre: Map<number, number>; perColonyGoods: Map<number, number>; perColonyFood: Map<number, number> } {
-  const flows: TradeFlow[] = [];
-  const perOre = new Map<number, number>();
-  const perGoods = new Map<number, number>();
-  const perFood = new Map<number, number>();
-  const caps = colonies.map((c) => storageCapacity(c));
-  // Kapazität je Route: Basis 4 Erz / 3 Güter; BESCHICKTES Logistikzentrum verdoppelt.
-  const oreCapOf = (c: ColonyState): number => (hasStaffedLogisticsHub(c) ? 8 : 4);
-  const goodsCapOf = (c: ColonyState): number => (hasStaffedLogisticsHub(c) ? 6 : 3);
-  const foodCapOf = (c: ColonyState): number => (hasStaffedLogisticsHub(c) ? 8 : 4);
-  /** Exportierbarer Nahrungsüberschuss: nur oberhalb von 5 Tagen Normalverbrauch (Puffer). */
-  const foodSurplus = (c: ColonyState): number => Math.max(0, Math.floor(c.food) - c.population * 5);
-  // Richtlinien gelten nur mit besetztem Logistikzentrum; sonst Defaults (alles an).
-  const effRouting = (c: ColonyState): RoutingPolicy =>
-    hasStaffedLogisticsHub(c) ? routingOf(c) : DEFAULT_ROUTING;
-  const sendsOre = colonies.map((c) => {
-    const r = effRouting(c);
-    return (c.planetNetwork?.connectedColonies ?? 0) >= 1 && r.exportOre && c.ore >= 4
-      ? Math.min(oreCapOf(c), Math.floor((c.ore - 4) / 2) + 1)
-      : 0;
-  });
-  void tick;
-  const inNet = (c: ColonyState): boolean => (c.planetNetwork?.connectedColonies ?? 0) >= 1;
+export function planShipments(nodes: TradeColony[], shipments: Shipment[]): PlannedShipment[] {
+  const infos = nodes.map(tradeNodeInfo);
+  const planned: PlannedShipment[] = [];
 
-  // --- Erz: Überschuss (Export erlaubt) -> Mangel (Import erlaubt) ---
-  const oreOrder = colonies.map((c, i) => i).sort((a, b) => colonies[b].ore - colonies[a].ore);
-  for (const si of oreOrder) {
-    if (!sendsOre[si]) continue;
-    const sender = colonies[si];
-    let remaining = sendsOre[si];
-    const receivers = colonies
-      .map((c, i) => i)
-      .filter((i) => i !== si && inNet(colonies[i]) && effRouting(colonies[i]).importOre)
-      .sort((a, b) => colonies[a].ore - colonies[b].ore);
-    for (const ri of receivers) {
-      if (remaining <= 0) break;
-      const recv = colonies[ri];
-      const room = Math.max(0, caps[ri] - recv.ore);
-      const amount = Math.min(remaining, room, oreCapOf(recv));
-      if (amount <= 0) continue;
-      sender.ore -= amount;
-      recv.ore += amount;
-      remaining -= amount;
-      flows.push({ fromColony: si, toColony: ri, ore: amount, goods: 0, food: 0 });
-      perOre.set(si, (perOre.get(si) ?? 0) - amount);
-      perOre.set(ri, (perOre.get(ri) ?? 0) + amount);
+  for (const resource of TRADE_RESOURCES) {
+    // Bereits zu dieser Kolonie unterwegs (gesamte Sendungsmenge dieser Ware).
+    const incoming = new Map<number, number>();
+    for (const sh of shipments) {
+      if (sh.resource !== resource || sh.amount <= 0) continue;
+      incoming.set(sh.toTile, (incoming.get(sh.toTile) ?? 0) + sh.amount);
     }
+
+    interface Offer { info: TradeNodeInfo; remaining: number; capLeft: number; }
+    interface Need { info: TradeNodeInfo; remaining: number; }
+    const offers: Offer[] = [];
+    const needs: Need[] = [];
+
+    for (const info of infos) {
+      const c = info.colony;
+      const target = targetStockOf(c, resource);
+      const stock = getStock(c, resource);
+      const offer = Math.max(0, stock - target);
+      const need = Math.max(0, target - stock - (incoming.get(info.tileIndex) ?? 0));
+      if (offer > 0 && info.gate && canExportResource(c, resource)) {
+        offers.push({ info, remaining: offer, capLeft: shipmentAmountPerDay(c, resource) });
+      }
+      if (need > 0 && info.gate && canImportResource(c, resource)) {
+        needs.push({ info, remaining: need });
+      }
+    }
+    if (!offers.length || !needs.length) continue;
+
+    // Größter Bedarf zuerst, bei Gleichstand kleinerer tileIndex.
+    needs.sort((a, b) => (b.remaining - a.remaining) || (a.info.tileIndex - b.info.tileIndex));
+    // Sender deterministisch: größtes Angebot zuerst, bei Gleichstand kleinerer tileIndex.
+    offers.sort((a, b) => (b.remaining - a.remaining) || (a.info.tileIndex - b.info.tileIndex));
+
+    for (const need of needs) {
+      for (const offer of offers) {
+        if (need.remaining <= 0) break;
+        if (offer.remaining <= 0 || offer.capLeft <= 0) continue;
+        if (offer.info.tileIndex === need.info.tileIndex) continue;
+        const amount = Math.min(need.remaining, offer.remaining, offer.capLeft);
+        if (amount <= 0) continue;
+        planned.push({
+          fromTile: offer.info.tileIndex,
+          toTile: need.info.tileIndex,
+          resource,
+          amount,
+          daysRemaining: shipmentTravelDays(offer.info, need.info),
+        });
+        need.remaining -= amount;
+        offer.remaining -= amount;
+        offer.capLeft -= amount;
+      }
+    }
+  }
+  return planned;
+}
+
+export interface TradeDelivery {
+  shipmentId: number;
+  fromTile: number;
+  toTile: number;
+  resource: TradeResource;
+  amount: number;
+}
+
+export interface TradeDayResult {
+  deliveries: TradeDelivery[];
+  dispatches: PlannedShipment[];
+  shipments: Shipment[];
+  /** Netto-Bestandsänderung je Kachel (Ankunft − Versand). */
+  perColonyOre: Map<number, number>;
+  perColonyGoods: Map<number, number>;
+  perColonyFood: Map<number, number>;
+  /** Für den Tick: heute angekommene minus heute versandte Nahrung (je Kachel). */
+  foodTradeDelta: Map<number, number>;
+}
+
+/**
+ * Ein Handelstag auf den übergebenen Zuständen: Ankünfte → neue Sendungen.
+ * Der Kolonie-Tick folgt danach in `doTick`. Mutiert Kolonien/Sendungen;
+ * für die Vorschau Klone übergeben (s. `previewTradeDay`).
+ */
+export function runTradeDay(nodes: TradeColony[], shipments: Shipment[]): TradeDayResult {
+  const byTile = new Map<number, TradeColony>();
+  for (const node of nodes) byTile.set(node.local.parentTileIndex, node);
+
+  const perColonyOre = new Map<number, number>();
+  const perColonyGoods = new Map<number, number>();
+  const perColonyFood = new Map<number, number>();
+  const addDelta = (tile: number, resource: TradeResource, delta: number): void => {
+    const map = resource === 'ore' ? perColonyOre
+      : resource === 'goods' ? perColonyGoods
+      : resource === 'food' ? perColonyFood
+      : null;
+    if (map) map.set(tile, (map.get(tile) ?? 0) + delta);
+  };
+
+  // 1) Ankünfte: Laufzeit herunterzählen; fällige Sendungen liefern, Rest bleibt unterwegs.
+  const remaining: Shipment[] = [];
+  const deliveries: TradeDelivery[] = [];
+  for (const sh of shipments) {
+    if (sh.amount <= 0) continue;
+    if (sh.daysRemaining > 1) {
+      remaining.push({ ...sh, daysRemaining: sh.daysRemaining - 1 });
+      continue;
+    }
+    const target = byTile.get(sh.toTile);
+    if (!target) {
+      remaining.push({ ...sh, daysRemaining: Math.max(1, sh.daysRemaining) });
+      continue;
+    }
+    const cap = storageCapacity(target.colony);
+    const current = getStock(target.colony, sh.resource);
+    const room = Math.max(0, cap - current);
+    const delivered = Math.min(sh.amount, room);
+    if (delivered > 0) {
+      setStock(target.colony, sh.resource, current + delivered);
+      addDelta(sh.toTile, sh.resource, delivered);
+      deliveries.push({ shipmentId: sh.id, fromTile: sh.fromTile, toTile: sh.toTile, resource: sh.resource, amount: delivered });
+    }
+    const leftover = sh.amount - delivered;
+    if (leftover > 0) remaining.push({ ...sh, amount: leftover, daysRemaining: 1 });
   }
 
-  // --- Güter: Überschuss >20 (Export erlaubt) -> Mangel (Import erlaubt) ---
-  const goodsOrder = colonies.map((c, i) => i).sort((a, b) => colonies[b].goods - colonies[a].goods);
-  for (const si of goodsOrder) {
-    const sender = colonies[si];
-    if (!inNet(sender) || !effRouting(sender).exportGoods || sender.goods <= 20) continue;
-    let remaining = Math.min(goodsCapOf(sender), sender.goods - 20);
-    const receivers = colonies
-      .map((c, i) => i)
-      .filter((i) => i !== si && inNet(colonies[i]) && effRouting(colonies[i]).importGoods)
-      .sort((a, b) => colonies[a].goods - colonies[b].goods);
-    for (const ri of receivers) {
-      if (remaining <= 0) break;
-      const recv = colonies[ri];
-      const room = Math.max(0, caps[ri] - recv.goods);
-      const amount = Math.min(remaining, room, goodsCapOf(recv));
-      if (amount <= 0) continue;
-      sender.goods -= amount;
-      recv.goods += amount;
-      remaining -= amount;
-      const last = flows[flows.length - 1];
-      if (last && last.fromColony === si && last.toColony === ri) last.goods += amount;
-      else flows.push({ fromColony: si, toColony: ri, ore: 0, goods: amount, food: 0 });
-      perGoods.set(si, (perGoods.get(si) ?? 0) - amount);
-      perGoods.set(ri, (perGoods.get(ri) ?? 0) + amount);
-    }
+  // 2) Neue Sendungen planen (rein auf dem Stand nach den Ankünften) und sofort abbuchen.
+  const dispatches = planShipments(nodes, remaining);
+  let nextId = shipments.reduce((max, sh) => Math.max(max, sh.id), 0) + 1;
+  const nextShipments = [...remaining];
+  for (const d of dispatches) {
+    const sender = byTile.get(d.fromTile);
+    if (!sender) continue;
+    const stock = getStock(sender.colony, d.resource);
+    setStock(sender.colony, d.resource, Math.max(0, stock - d.amount));
+    addDelta(d.fromTile, d.resource, -d.amount);
+    nextShipments.push({
+      id: nextId++,
+      fromTile: d.fromTile,
+      toTile: d.toTile,
+      resource: d.resource,
+      amount: d.amount,
+      daysRemaining: d.daysRemaining,
+    });
   }
-  // --- Nahrung: Überschuss oberhalb 5-Tage-Puffer -> Mangel (< 5 Tage). ---
-  // Sequentielles Abbuchen je Sendung: keine doppelte Reservierung desselben Überschusses.
-  const foodOrder = colonies.map((c, i) => i).sort((a, b) => foodSurplus(colonies[b]) - foodSurplus(colonies[a]));
-  for (const si of foodOrder) {
-    const sender = colonies[si];
-    if (!inNet(sender) || !effRouting(sender).exportFood) continue;
-    let remaining = Math.min(foodCapOf(sender), foodSurplus(sender));
-    if (remaining <= 0) continue;
-    const receivers = colonies
-      .map((c, i) => i)
-      .filter((i) => i !== si && inNet(colonies[i]) && effRouting(colonies[i]).importFood && colonies[i].food < colonies[i].population * 5)
-      .sort((a, b) => colonies[a].food - colonies[b].food);
-    for (const ri of receivers) {
-      if (remaining <= 0) break;
-      const recv = colonies[ri];
-      const room = Math.max(0, caps[ri] - recv.food);
-      const need = Math.max(0, recv.population * 5 - Math.floor(recv.food));
-      const amount = Math.min(remaining, room, need, foodCapOf(recv));
-      if (amount <= 0) continue;
-      sender.food -= amount;
-      recv.food += amount;
-      remaining -= amount;
-      const last = flows[flows.length - 1];
-      if (last && last.fromColony === si && last.toColony === ri) last.food += amount;
-      else flows.push({ fromColony: si, toColony: ri, ore: 0, goods: 0, food: amount });
-      perFood.set(si, (perFood.get(si) ?? 0) - amount);
-      perFood.set(ri, (perFood.get(ri) ?? 0) + amount);
-    }
-  }
-  return { flows, perColonyOre: perOre, perColonyGoods: perGoods, perColonyFood: perFood };
+
+  return {
+    deliveries,
+    dispatches,
+    shipments: nextShipments,
+    perColonyOre,
+    perColonyGoods,
+    perColonyFood,
+    foodTradeDelta: perColonyFood,
+  };
+}
+
+/** Kolonie-Kopie für die Handelsvorschau (Bestände inkl. `stock` und Sendungen). */
+export function cloneColonyForTrade(c: ColonyState): ColonyState {
+  return {
+    ...c,
+    buildings: c.buildings.map((b) => ({ ...b })),
+    roads: c.roads ? c.roads.map((r) => ({ ...r })) : [],
+    rails: c.rails?.map((r) => ({ ...r })),
+    routing: c.routing
+      ? {
+          ...c.routing,
+          blockedExport: c.routing.blockedExport ? [...c.routing.blockedExport] : undefined,
+          blockedImport: c.routing.blockedImport ? [...c.routing.blockedImport] : undefined,
+        }
+      : undefined,
+    stock: c.stock ? { ...c.stock } : undefined,
+  };
+}
+
+/** Vorschau eines Handelstags auf Kopien — verändert weder Kolonien noch Sendungen. */
+export function previewTradeDay(nodes: TradeColony[], shipments: Shipment[]): TradeDayResult {
+  return runTradeDay(
+    nodes.map((n) => ({ local: n.local, colony: cloneColonyForTrade(n.colony) })),
+    shipments.map((sh) => ({ ...sh })),
+  );
 }
 
 /** Deterministischer Seed-Anteil für Tor-Routen (Render-Stabilität). */

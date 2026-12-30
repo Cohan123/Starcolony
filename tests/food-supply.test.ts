@@ -5,9 +5,9 @@ import {
   colonyNotifications, energyBalance, staffingSummary, foodSupplyInfo,
   effectivePopulationUse, type ColonyState,
 } from '../src/colony/simulation';
-import { applyPlanetTrade } from '../src/planet/planetNetwork';
+import { runTradeDay } from '../src/planet/planetNetwork';
 
-function syntheticMap(): LocalMap {
+function syntheticMap(parentX = 0, parentY = 0): LocalMap {
   const tiles: LocalTile[] = [];
   for (let y = 0; y < 14; y++) for (let x = 0; x < 14; x++) {
     tiles.push({
@@ -17,8 +17,8 @@ function syntheticMap(): LocalMap {
     });
   }
   return {
-    width: 14, height: 14, parentTileIndex: 0,
-    parentTileX: 0, parentTileY: 0, parentBiome: 'GRASSLAND', tiles,
+    width: 14, height: 14, parentTileIndex: parentY * 129 + parentX,
+    parentTileX: parentX, parentTileY: parentY, parentBiome: 'GRASSLAND', tiles,
   };
 }
 
@@ -137,51 +137,71 @@ function tradeColony(food: number, pop: number, withHub: boolean, local: LocalMa
   }
   c.food = food;
   c.population = pop;
-  c.planetNetwork = { connectedColonies: 1, seed: 1 };
+  c.roads = [{ x: 0, y: 6 }]; // Tor am Kartenrand
   return c;
 }
 
 describe('Nahrungshandel', () => {
   it('10) Export nur oberhalb des 5-Tage-Puffers; Empfänger unter Puffer wird versorgt', () => {
-    const local = syntheticMap();
-    const rich = tradeColony(100, 6, false, local); // Puffer 30, Überschuss 70
-    const poor = tradeColony(0, 6, false, local);
-    const res = applyPlanetTrade([rich, poor], 1);
-    const sent = res.flows.reduce((s, f) => s + f.food, 0);
+    const localRich = syntheticMap(0, 0);
+    const localPoor = syntheticMap(2, 0);
+    const rich = tradeColony(100, 6, false, localRich); // Puffer 30, Überschuss 70
+    const poor = tradeColony(0, 6, false, localPoor);
+    const nodes = [{ local: localRich, colony: rich }, { local: localPoor, colony: poor }];
+    let res = runTradeDay(nodes, []);
+    const sent = res.dispatches.filter((d) => d.resource === 'food').reduce((s, d) => s + d.amount, 0);
     expect(sent).toBeGreaterThan(0);
     expect(sent).toBeLessThanOrEqual(4); // Basis-Kapazität ohne Hub
+    expect(rich.food).toBe(100 - sent); // Abgang sofort
     expect(rich.food).toBeGreaterThanOrEqual(30); // Puffer gewahrt
-    expect(poor.food).toBe(sent);
-    expect(res.perColonyFood.get(0)).toBe(-sent);
-    expect(res.perColonyFood.get(1)).toBe(sent);
+    expect(poor.food).toBe(0); // noch unterwegs
+    expect(res.foodTradeDelta.get(localRich.parentTileIndex)).toBe(-sent);
+    expect(res.foodTradeDelta.get(localPoor.parentTileIndex) ?? 0).toBe(0);
+    // Nächster Tag: Ankunft beim Empfänger.
+    res = runTradeDay(nodes, res.shipments);
+    expect(poor.food).toBeGreaterThanOrEqual(sent);
+    expect(res.foodTradeDelta.get(localPoor.parentTileIndex)).toBe(sent);
   });
 
   it('11) Logistikzentrum verdoppelt die Nahrungs-Kapazität (8 statt 4)', () => {
-    const local = syntheticMap();
-    const rich = tradeColony(100, 6, true, local);
-    const poor = tradeColony(0, 6, true, local);
-    const res = applyPlanetTrade([rich, poor], 1);
-    const sent = res.flows.reduce((s, f) => s + f.food, 0);
+    const localRich = syntheticMap(0, 0);
+    const localPoor = syntheticMap(2, 0);
+    const rich = tradeColony(100, 6, true, localRich);
+    const poor = tradeColony(0, 6, true, localPoor);
+    const res = runTradeDay([{ local: localRich, colony: rich }, { local: localPoor, colony: poor }], []);
+    const sent = res.dispatches.filter((d) => d.resource === 'food').reduce((s, d) => s + d.amount, 0);
     expect(sent).toBe(8);
   });
 
   it('14) Keine Doppelreservierung: Gesamt-Export übersteigt nie den Überschuss über dem Puffer', () => {
-    const local = syntheticMap();
-    const rich = tradeColony(38, 6, false, local); // Puffer 30 -> Überschuss 8
-    const p1 = tradeColony(0, 6, false, local);
-    const p2 = tradeColony(0, 6, false, local);
-    const res = applyPlanetTrade([rich, p1, p2], 1);
-    const sent = res.flows.reduce((s, f) => s + f.food, 0);
+    const localRich = syntheticMap(0, 0);
+    const localP1 = syntheticMap(2, 0);
+    const localP2 = syntheticMap(4, 0);
+    const rich = tradeColony(38, 6, false, localRich); // Puffer 30 -> Überschuss 8
+    const p1 = tradeColony(0, 6, false, localP1);
+    const p2 = tradeColony(0, 6, false, localP2);
+    const nodes = [
+      { local: localRich, colony: rich }, { local: localP1, colony: p1 }, { local: localP2, colony: p2 },
+    ];
+    let res = runTradeDay(nodes, []);
+    let sent = res.dispatches.filter((d) => d.resource === 'food').reduce((s, d) => s + d.amount, 0);
+    let shipments = res.shipments;
+    for (let day = 0; day < 5; day++) {
+      res = runTradeDay(nodes, shipments);
+      shipments = res.shipments;
+      sent += res.dispatches.filter((d) => d.resource === 'food').reduce((s, d) => s + d.amount, 0);
+    }
     expect(sent).toBeLessThanOrEqual(8);
     expect(rich.food).toBeGreaterThanOrEqual(30);
   });
 
   it('Kein Export, wenn der Sender selbst unter dem Puffer liegt', () => {
-    const local = syntheticMap();
-    const a = tradeColony(20, 6, false, local); // unter Puffer (30)
-    const b = tradeColony(0, 6, false, local);
-    const res = applyPlanetTrade([a, b], 1);
-    expect(res.flows.reduce((s, f) => s + f.food, 0)).toBe(0);
+    const localA = syntheticMap(0, 0);
+    const localB = syntheticMap(2, 0);
+    const a = tradeColony(20, 6, false, localA); // unter Puffer (30)
+    const b = tradeColony(0, 6, false, localB);
+    const res = runTradeDay([{ local: localA, colony: a }, { local: localB, colony: b }], []);
+    expect(res.dispatches.filter((d) => d.resource === 'food')).toHaveLength(0);
     expect(a.food).toBe(20);
   });
 });

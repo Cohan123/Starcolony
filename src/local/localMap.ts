@@ -21,6 +21,7 @@ import { Rng } from '../core/rng';
 import { clamp, lerp, roundClamp } from '../core/util';
 import { classifyBiome, BIOME_THRESHOLDS, type Biome } from '../worldgen/biomes';
 import type { GeneratedWorld } from '../worldgen/generator';
+import { applyLocalEcology } from './ecology';
 
 export type LocalWater = 'NONE' | 'RIVER' | 'LAKE' | 'OCEAN';
 
@@ -39,6 +40,10 @@ export interface LocalTile {
   flux: boolean;
   aquifer: boolean;
   oreRichness: number;
+  /** Phase 7: lokale, rein visuelle Ökologie (0..100); fehlt in Altständen. */
+  fertility?: number;
+  moisture?: number;
+  forestDensity?: number;
 }
 
 export interface LocalMap {
@@ -252,7 +257,7 @@ export function expandLandingTile(
     }
   }
 
-  return {
+  const local: LocalMap = {
     width: size, height: size,
     planetKind: world.params.planetKind,
     parentTileIndex: tileIndex,
@@ -260,17 +265,10 @@ export function expandLandingTile(
     parentBiome,
     tiles,
   };
+  // Phase 7: lokale Ökologie rein ableiten (DF-Felder bleiben unangetastet).
+  applyLocalEcology(local);
+  return local;
 }
 
-/** DF-Embark-Analogie: Eignung eines Welt-Tiles als Landeplatz (0..100). */
-export function landingSuitability(world: GeneratedWorld, tileIndex: number): number {
-  const biome = world.biomes[tileIndex];
-  if (biome === 'OCEAN' || biome === 'GLACIER' || biome === 'LAVA') return 0;
-  const f = world.fields;
-  const temp = f.temperature[tileIndex];
-  const tempScore = clamp(100 - Math.abs(temp - 50) * 2.2, 0, 100);
-  const slopeScore = clamp(100 - Math.abs(f.elevation[tileIndex] - 150) * 0.35, 0, 100);
-  const waterScore = world.river[tileIndex] || world.lake[tileIndex] ? 100 : f.rainfall[tileIndex] >= 40 ? 70 : 40;
-  const oreScore = world.geology[tileIndex].oreRichness;
-  return Math.round(tempScore * 0.3 + slopeScore * 0.3 + waterScore * 0.2 + oreScore * 0.2);
-}
+export { landingSuitability, landingSuitabilityBreakdown } from '../worldgen/landing';
+export type { LandingBreakdown, LandingWeights } from '../worldgen/landing';

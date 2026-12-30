@@ -220,7 +220,7 @@ function jobsOf(s: ColonyState, type?: ZoneType): number {
 }
 
 export function computeSupplyInfo(s: ColonyState, local: LocalMap, planetKind: PlanetKind = 'EARTH_LIKE'): SupplyInfo {
-  const bal = dailyBalance(s, local);
+  const bal = dailyBalance(s, local, 0, 0, 0, planetKind);
   const energy = energyBalance(s);
   const pop = s.population;
   const housing = housingCapacity(s);
@@ -263,7 +263,7 @@ export function computeZoneDemand(
   const freeHousing = housing - pop;
   const staffing = staffingSummary(s);
   const energy = energyBalance(s);
-  const bal = dailyBalance(s, local);
+  const bal = dailyBalance(s, local, 0, 0, 0, planetKind);
   const mods = PLANET_ZONE_MODIFIERS[planetKind];
 
   const comJobs = jobsOf(s, 'COMMERCIAL');

@@ -3,12 +3,14 @@ tags:
   - projekt
   - iststand
 status: aktiv
-aktualisiert: 2026-12-22
+aktualisiert: 2026-12-29
 ---
 
 # StarColony – Iststand
 
 > Verknüpft aus [[Projekte/StarColony]]. Vollständige Werte-Tabellen: `RESSOURCEN.md` im Repo-Hauptverzeichnis. Diese Notiz liegt zusätzlich als `Iststand.md` im Repo-Hauptverzeichnis (`~/Dokumente/Programmierprojekte/StarColonie/Iststand.md`).
+>
+> **Nachtrag 2026-12-29:** Die Abschnitte unten beschreiben den Stand 2026-12-22 und sind in Teilen überholt. Aktuell: Schritt 1 (13 Produktionsstätten in `production.ts`), Schritt 2 (Transporte mit Laufzeit: `Shipment`/`planShipments`/`runTradeDay`/`previewTradeDay` statt `applyPlanetTrade`, `GameState.shipments`, Routing-Sperrlisten) und die Weltgen-Roadmap-Phasen 0–4, 6, 7 sind umgesetzt (Phase 5 Bodenrouten geparkt, Shuttle-Direktrouten bleiben Standard): Phase 0/1 Welt-Validator + Landeplatz-Garantie (`landing.ts`, `validation.ts`, Referenz-Hashes), Phase 2 verfeinerte Landeignung (`landingSuitabilityBreakdown`, Gewichte/Idealtemperaturen je Planetentyp, Schwelle 20), Phase 3 benannte Regionen (`regions.ts`, `namePools.ts`, `world.regions?`, Save/Load, UI-Overlay), Phase 4 POIs (`pois.ts`/`poiDefs.ts`, rein visuell, `world.pois?`), Phase 6 Höhenkarten-Import Variante A (`mapImport.ts`, optionaler Offset nach Bandformung, Rejection bleibt), Phase 7 lokale Ökologie (`local/ecology.ts`, optionale `fertility`/`moisture`/`forestDensity`, Alt-Save-Fallback, rein visuell). Stand: 44 Testdateien / 328/328 Tests, Typecheck/Build grün, Referenz-Hashes unverändert, alles uncommittet. Details: `docs/worldgen-extensions.md` und Joplin `Weltengenerierung_to_do`.
 
 ## 1. Aktueller Stand (2026-12-22)
 
@@ -35,7 +37,7 @@ Es gibt **ein** Wirtschaftssystem für alles: Gebäude — ob manuell platziert 
 
 ### Tagesablauf (ein Tick = ein Tag, Reihenfolge verbindlich)
 
-1. **Handel** zwischen Tor-Kolonien (`applyPlanetTrade`, vor dem Tick, mutiert Bestände).
+1. **Transporte** zwischen Tor-Kolonien (`runTradeDay`: Ankünfte → neue Sendungen, vor dem Tick; mutiert Bestände und `GameState.shipments`).
 2. **Baufortschritt:** Baustellen rücken um 1 Tag vor (im Pause-Modus kein Tick → neue Gebäude bleiben in Stufe „Bodenplatten“).
 3. **Straßennetz** wird neu berechnet (Komponenten aus Straßen + berührenden Gebäudeflächen).
 4. **Personalzuteilung** dynamisch nach Priorität (s. u.).
@@ -196,3 +198,13 @@ Zwei gemeldete Fehler gefixt: (1) **Planeten bewegten sich (gefühl) nicht** —
 ## Nachtrag 2026-12-27 (4): Rechtsklick-Pan in Planetenoberfläche und Bauplatzansicht
 
 `onMouseDown/onMouseUp/onMouseMove` in `main.ts`: Rechte Maustaste (Button 2) startet in `world` und `colony` (Bauplatzansicht) einen Pan-Drag über `activeCamera().panBy` — unabhängig vom aktiven Werkzeug (Zonen/Straßen bleiben links). Kontextmenü auf dem Canvas wird in diesen Ansichten unterdrückt; `panButton` wird bei mouseup/verlorenem Button-Status zurückgesetzt. 264/264 Tests, Build, Server :4173 (HTTP 200), uncommittet.
+
+## Nachtrag 2026-12-29: Weltgen-Roadmap Phase 2–7 (Phase 5 geparkt)
+
+- **Phase 2 – Landeignung verfeinert:** `landingSuitabilityBreakdown` in `src/worldgen/landing.ts` (Teilscores Temperatur/Position/Relief/Wasser/Erz + Gewichte + `idealTemperature`, `total = clamp(Math.round(gewichtete Summe), 0, 100)`), `landingWeights`/`landingIdealTemperature` je Planetentyp in `planetProfiles.ts`, `MIN_LANDING_SUITABILITY = 20` in `validation.ts` kalibriert, Teilscores im Tile-Info-Panel; `tests/landing.test.ts` (7).
+- **Phase 3 – Benannte Regionen:** `src/worldgen/regions.ts` + `src/worldgen/namePools.ts`; Kandidatenzentren je Landmasse (Fallback bestes Land-Tile), Multi-Source-Dijkstra mit eigenen Kantenkosten (`base 1`, `biomeChange 5`, `highland 3`, `waterCrossing 4`), Zentren-Nachjustierung, Insel-/Küsten-/Biomanteile, deutsche Namen aus eigenen Silbenlisten (`fork('regions').fork('names')`); `world.regions?` zusätzlich zu `subregions`, Save/Load + Alt-Save-Nachberechnung, UI-Checkbox/Overlay/Labels, Tile-Info; `tests/regions.test.ts` (6).
+- **Phase 4 – POIs:** `src/worldgen/poiDefs.ts` + `src/worldgen/pois.ts` (`RUIN`/`CAMP`/`RESOURCE_OUTPOST`/`LANDMARK`), gewichtete deterministische Auswahl (`fork('pois')`, Klima × Terrain × Erz/Wasser), Mindestabstand je Typ, keine Doppeltiles, Regionsdeckel, deutsche Namen; `world.pois?`, Save/Load + Alt-Save, Kartenfilter + Marker + Tile-Info; rein visuell/Daten ohne Gameplay-Wirkung; `tests/pois.test.ts` (7).
+- **Phase 5 – Terrainrouten:** geparkt; Entscheidung dokumentiert (Shuttle-Direktrouten bleiben Hauptlogistik, keine Bodenrouten in diesem Auftrag, Schritt-2-Sendungsmodell unberührt).
+- **Phase 6 – Höhenkarten-Import (Variante A):** `src/worldgen/mapImport.ts` (Grünkanal `g/255 → -1..+1`, Quadratprüfung, bilineare Skalierung auf `dimX×dimY`, Offset-Klemmung `1..400`); `GenerateOptions.heightMap?`, Offset nach Bandformung vor Ozeanplatzierung/Biom-Minima/Hydrologie, ohne Import identische Pfade/Hashes, DF-Rejection bleibt aktiv; UI-Datei-Picker (PNG/JPEG, MIME + Bilddekodierung), Stärke-Regler, Entfernen; `tests/map-import.test.ts` (7).
+- **Phase 7 – Lokale Ökologie (rein visuell):** `src/local/ecology.ts` (`fertility`/`moisture`/`forestDensity` 0..100, lokaler Luv/Lee-Effekt, Wasserzugang, deterministischer Hash-Jitter ohne neue RNG-Ziehung), optionale Felder auf `LocalTile`, `expandLandingTile` befüllt deterministisch, `deserializeGame`-Fallback für Alt-Saves, Zelle-Panel-Anzeige + `decorForCell` nutzt `forestDensity`; DF-Felder `rainfall`/`drainage` unangetastet; `tests/ecology.test.ts` (9).
+- **Verifikation:** `npm test` 44 Dateien / 328/328 Tests grün, `npm run typecheck` grün, `npm run build` grün, Referenz-Hashes/`attempts` unverändert; weiterhin alles uncommittet (kein Commit/Push ohne Zustimmung).

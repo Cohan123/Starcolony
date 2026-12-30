@@ -12,6 +12,7 @@
  */
 import type { PlanetKind } from '../colony/zones';
 import type { BiomeName, FieldRange, WorldGenParams } from './params';
+import type { LandingWeights } from './landing';
 
 export type HydrologyMode = 'NONE' | 'LAVA' | 'DRY_CHANNELS' | 'FROZEN' | 'NORMAL' | 'OCEAN';
 
@@ -34,6 +35,10 @@ export interface PlanetaryGenerationProfile {
   aquiferChance: number | null;
   /** Erzreichtums-Faktor der Geologie (1 = neutral). */
   oreRichnessFactor: number;
+  /** Landeignungs-Gewichte (Phase 2); fehlt = EARTH_LIKE-Defaults in `landing.ts`. */
+  landingWeights?: LandingWeights;
+  /** Ideale Temperatur (0..100) für den Temperatur-Teilscore; fehlt = 50. */
+  landingIdealTemperature?: number;
   features: {
     craters?: boolean;
     dunes?: boolean;
@@ -60,6 +65,8 @@ export const PLANET_PROFILES: Record<PlanetKind, PlanetaryGenerationProfile> = {
     hydrologyMode: 'NONE',
     aquiferChance: 0.08,
     oreRichnessFactor: 1.3,
+    landingWeights: { temperature: 0.2, position: 0.15, relief: 0.15, water: 0.15, ore: 0.35 },
+    landingIdealTemperature: 45,
     features: { craters: true },
   },
   LAVA: {
@@ -75,6 +82,8 @@ export const PLANET_PROFILES: Record<PlanetKind, PlanetaryGenerationProfile> = {
     hydrologyMode: 'LAVA',
     aquiferChance: 0.05,
     oreRichnessFactor: 1.25,
+    landingWeights: { temperature: 0.2, position: 0.15, relief: 0.2, water: 0.05, ore: 0.4 },
+    landingIdealTemperature: 80,
     features: { lavaFields: true, craters: true },
   },
   DESERT: {
@@ -90,6 +99,8 @@ export const PLANET_PROFILES: Record<PlanetKind, PlanetaryGenerationProfile> = {
     hydrologyMode: 'DRY_CHANNELS',
     aquiferChance: 0.35,
     oreRichnessFactor: 1,
+    landingWeights: { temperature: 0.25, position: 0.15, relief: 0.15, water: 0.25, ore: 0.2 },
+    landingIdealTemperature: 60,
     features: { dunes: true, dryChannels: true },
   },
   ICE: {
@@ -105,6 +116,8 @@ export const PLANET_PROFILES: Record<PlanetKind, PlanetaryGenerationProfile> = {
     hydrologyMode: 'FROZEN',
     aquiferChance: 0.25,
     oreRichnessFactor: 1,
+    landingWeights: { temperature: 0.25, position: 0.15, relief: 0.15, water: 0.25, ore: 0.2 },
+    landingIdealTemperature: 32,
     features: { iceCaps: true },
   },
   EARTH_LIKE: {
@@ -120,6 +133,8 @@ export const PLANET_PROFILES: Record<PlanetKind, PlanetaryGenerationProfile> = {
     hydrologyMode: 'NORMAL',
     aquiferChance: null,
     oreRichnessFactor: 1,
+    landingWeights: { temperature: 0.3, position: 0.15, relief: 0.15, water: 0.2, ore: 0.2 },
+    landingIdealTemperature: 50,
     features: {},
   },
   OCEAN: {
@@ -135,6 +150,8 @@ export const PLANET_PROFILES: Record<PlanetKind, PlanetaryGenerationProfile> = {
     hydrologyMode: 'OCEAN',
     aquiferChance: 0.15,
     oreRichnessFactor: 0.9,
+    landingWeights: { temperature: 0.25, position: 0.1, relief: 0.1, water: 0.35, ore: 0.2 },
+    landingIdealTemperature: 50,
     features: { islands: true },
   },
 };

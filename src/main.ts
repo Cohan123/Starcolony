@@ -3,19 +3,26 @@ import {
   newGame, enterPlanet, landAt, serializeGame, deserializeGame, deserializeWorld,
   activeColony, syncLegacyFields, type GameState,
 } from './save/savegame';
-import { WorldGenerationError, type GeneratedWorld } from './worldgen/generator';
+import { WorldGenerationError, type GeneratedWorld, type GenerateOptions } from './worldgen/generator';
+import { prepareHeightMap, isSquareImage } from './worldgen/mapImport';
+import { ecologyTierDe } from './local/ecology';
+import { planetToWorldParams } from './planet/planetAdapter';
 import { habitabilityScore } from './system/starSystem';
 import { BIOME_COLORS, BIOME_LABELS_DE } from './worldgen/biomes';
 import { BIOME_NAMES, serializeParams } from './worldgen/params';
-import { landingSuitability } from './local/localMap';
+import { landingSuitability, landingSuitabilityBreakdown } from './local/localMap';
+import { worldValidation } from './worldgen/validation';
+import { POI_DEFS } from './worldgen/poiDefs';
 import {
   BUILDING_DEFS, placeBuilding, removeBuilding, tickColony,
   energyBalance, housingCapacity, buildingAtCell, footprintCells,
   placeRoad, placeRail, railAt, railList, RAIL_COST_ORE, removeRoad, roadAt, roadComponents, ROAD_COST_ORE,
   dailyBalance, foodOf, routingOf, hasLogisticsHub, staffingSummary, isStaffed, addManualRoute, removeManualRoute, manualRoutes,
   foundingRequiredFor, buildingStatus, colonyNotifications, foodSupplyInfo, RESEARCH_DEFS, hasResearch, BASE_STORAGE_CAPACITY, isUnderConstruction, rotateQuarterTurns, findFreeBuildSpot, storageCapacity, footprintDimsFor, satisfactionOf, colonyDisplayName, setColonyName,
-  type BuildingType,
+  RESOURCE_LABELS_DE, TRADE_RESOURCE_LABELS_DE, NEW_TRADE_RESOURCES, setResourceRoutingAllowed, stockOf,
+  type BuildingType, type ResourceId,
 } from './colony/simulation';
+import { PRODUCTION_DEFS, type ProductionType } from './colony/production';
 import { SystemView } from './ui/systemView';
 import { WorldView, type HydrologyOverlay } from './ui/worldView';
 import { ColonyView, drawBuildingArt } from './ui/colonyView';
@@ -26,7 +33,7 @@ import { decorForCell, hash01, landscapeProfile, type DecorKind } from './ui/lan
 import { levelLabel, topLevelForTile } from './ui/zlevels';
 import { arrowPanDelta, speedIntervalMs } from './ui/camera';
 import { oreTierFor, ORE_TIER_LABELS_DE } from './ui/resources';
-import { refreshPlanetNetwork, planetRoutes, gateAnchors, applyPlanetTrade, planetHasColonyCenter, type PlanetColony } from './planet/planetNetwork';
+import { refreshPlanetNetwork, planetRoutes, gateAnchors, runTradeDay, previewTradeDay, planetHasColonyCenter, type PlanetColony } from './planet/planetNetwork';
 import { hasRoadPath, advanceVehicleClock } from './ui/vehicles';
 import {
   classifyPlanetKind, computeZoneDemand, developZones, setZone, zoneAt, zoneDevelopmentHint,
@@ -47,6 +54,24 @@ const DECOR_LABELS_DE: Record<DecorKind, string> = {
   pine: 'Nadelbaum', oak: 'Laubbaum', bush: 'Strauch', rock: 'Felsblock',
   crystal: 'Erzkristalle', cactus: 'Kaktus', reed: 'Schilf', tuft: 'Grasbüschel', snowdrift: 'Schneeverwehung',
 };
+
+const NEW_PRODUCTION_TYPES: ProductionType[] = Object.keys(PRODUCTION_DEFS) as ProductionType[];
+
+const RESOURCE_COLORS: Record<ResourceId, string> = {
+  ore: '#f59e0b', preciousOre: '#fbbf24', crystals: '#a78bfa', sand: '#d6b06b', water: '#38bdf8', gas: '#2dd4bf', crops: '#84cc16',
+  metal: '#94a3b8', alloy: '#cbd5e1', preciousMetal: '#facc15', chemicals: '#c084fc', electronics: '#22d3ee',
+  goods: '#60a5fa', luxury: '#e879f9',
+};
+
+function productionRecipeSummary(pt: ProductionType): string {
+  const p = PRODUCTION_DEFS[pt];
+  const fmt = (stock: Partial<Record<ResourceId, number>>): string => Object.entries(stock)
+    .filter(([, n]) => (n ?? 0) > 0)
+    .map(([r, n]) => `${n} ${RESOURCE_LABELS_DE[r as ResourceId]}`)
+    .join(' + ') || '—';
+  const inputs = Object.keys(p.input).length > 0 ? `${fmt(p.input)} → ` : '';
+  return `${inputs}${fmt(p.output)}/Tag`;
+}
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -71,7 +96,12 @@ class App {
   private showInfluence = true;
   private showColonies = true;
   private showRoutes = true;
+  private showRegions = false;
+  private showPois = true;
   private hydrologyOverlay: HydrologyOverlay = 'off';
+  /** Phase 6 (Szenario-Import): hochgeladene Höhenkarte, wird bei Planetenstart angewandt. */
+  private pendingHeightMap: { rgba: Uint8ClampedArray; width: number; height: number; strength: number; name: string } | null = null;
+  private heightMapStrength = 100;
   private showResourceOverlay = false;
   private tool: Tool = 'INFO';
   /** Bau-Rotation in Vierteldrehungen (R-Taste), gilt für die nächste Platzierung. */
@@ -782,7 +812,8 @@ class App {
     const activeIdx = this.state.activeColonyIndex ?? 0;
     return colonyNotifications(this.state.colony, this.state.local, {
       foundingRequired: this.activeFoundingRequired(),
-      tradeFoodDelta: this.tradePreview(activeIdx, this.state.colony.tick + 1).food,
+      tradeFoodDelta: this.tradePreview(activeIdx).food,
+      planetKind: this.currentPlanetKind(),
     });
   }
 
@@ -983,6 +1014,7 @@ class App {
       if (def.goodsInput) stats.push(`⚙ −${def.goodsInput}/Tag Versorgung`);
       if (def.housing) stats.push(`🏠 +${def.housing} Wohnraum`);
       if (def.storageBonus) stats.push(`📦 +${def.storageBonus} Lager`);
+      if (def.productionType) stats.push(`🔧 ${productionRecipeSummary(def.productionType)}`);
       if (def.type === 'MINE') stats.push('⬡ 3–5/Tag nach Reichtum');
       stats.push(`⏱ ${def.buildDays} Tage · ${def.footprintW}×${def.footprintH}`);
       return stats;
@@ -1017,7 +1049,10 @@ class App {
         <div class="bt-reason" style="color:var(--muted)">entsteht automatisch in der Zone</div>
       </div>`;
     };
-    const manualAll: BuildingType[] = ['COLONY_CENTER', 'OUTPOST', 'MINE', 'POWER_PLANT', 'STORAGE', 'HYDROPONICS', ...(planetFood ? [planetFood] : []), 'LOGISTICS_HUB'];
+    const manualAll: BuildingType[] = [
+      'COLONY_CENTER', 'OUTPOST', 'MINE', 'POWER_PLANT', 'STORAGE', 'HYDROPONICS',
+      ...(planetFood ? [planetFood] : []), ...NEW_PRODUCTION_TYPES, 'LOGISTICS_HUB',
+    ];
     const zoneInfoAll: BuildingType[] = ['HABITAT', 'RES_HOUSE', 'RES_APARTMENT', 'RES_TOWER', 'COM_KIOSK', 'COM_STORE', 'COM_MARKET', 'COM_MALL', 'FACTORY', 'IND_WORKSHOP', 'IND_COMPLEX', 'IND_HUB'];
     const matches = (t: BuildingType): boolean =>
       this.buildSearch.trim() === '' || BUILDING_DEFS[t].labelDe.toLowerCase().includes(this.buildSearch.trim().toLowerCase());
@@ -1027,7 +1062,11 @@ class App {
     } else if (cat === 2) {
       html = (['HYDROPONICS', ...(planetFood ? [planetFood] : []), 'COLONY_CENTER', 'OUTPOST'] as BuildingType[]).map(manualTile).join('');
     } else if (cat === 3) {
-      html = [manualTile('MINE'), ...(['FACTORY', 'IND_WORKSHOP', 'IND_COMPLEX', 'IND_HUB'] as BuildingType[]).map(zoneInfoTile)].join('');
+      html = [
+        manualTile('MINE'),
+        ...NEW_PRODUCTION_TYPES.map(manualTile),
+        ...(['FACTORY', 'IND_WORKSHOP', 'IND_COMPLEX', 'IND_HUB'] as BuildingType[]).map(zoneInfoTile),
+      ].join('');
     } else if (cat === 4) {
       html = (['STORAGE', 'LOGISTICS_HUB'] as BuildingType[]).map(manualTile).join('');
     } else if (cat === 5) {
@@ -1115,8 +1154,8 @@ class App {
     if (colony && local && this.selectedBuildingId !== null) {
       const b = colony.buildings.find((x) => x.id === this.selectedBuildingId);
       if (b) {
-        const st = buildingStatus(colony, local, b);
-        const kindLabel: Record<string, string> = { ore: 'Erz', goods: 'Güter', food: 'Nahrung', energy: 'Energie' };
+        const st = buildingStatus(colony, local, b, this.currentPlanetKind());
+        const kindLabel: Record<string, string> = { ...RESOURCE_LABELS_DE, food: 'Nahrung', energy: 'Energie' };
         const route = routingOf(colony);
         const rows: Array<[string, string]> = [
           ...(b.rotation ? [['Rotation', `${b.rotation * 90}°`] as [string, string]] : []),
@@ -1128,6 +1167,7 @@ class App {
             : '— (passiv)'],
         ];
         if (b.type === 'FACTORY') rows.push(['Eingang', '3 Erz/Tag bei laufender Produktion']);
+        if (st.def.productionType) rows.push(['Rezept', productionRecipeSummary(st.def.productionType)]);
         if (st.oreRichness !== undefined) rows.push(['Erzreichtum (Anker)', String(st.oreRichness)]);
         rows.push(
           ['Personal', st.workersRequired === 0 ? '— (passiv, ohne Personal)' : `${st.workersAssigned}/${st.workersRequired} Kolonisten`],
@@ -1145,7 +1185,16 @@ class App {
           const r = routingOf(colony);
           const chk = (id: 'exportOre' | 'exportGoods' | 'exportFood' | 'importOre' | 'importGoods' | 'importFood', label: string) =>
             `<label><input type="checkbox" data-routing="${id}" ${r[id] ? 'checked' : ''} /> ${label}</label>`;
-          return `<h3>Routing (Handel Richtungen)</h3><div class="kv"><span class="k">Export</span><span class="v">${chk('exportOre', 'Erz')} ${chk('exportGoods', 'Güter')} ${chk('exportFood', 'Nahrung')}</span><span class="k">Import</span><span class="v">${chk('importOre', 'Erz')} ${chk('importGoods', 'Güter')} ${chk('importFood', 'Nahrung')}</span></div>`;
+          const newChk = (resource: ResourceId, dir: 'export' | 'import', label: string) => {
+            const blocked = (dir === 'export' ? r.blockedExport : r.blockedImport) ?? [];
+            return `<label><input type="checkbox" data-routing-new="${resource}" data-routing-dir="${dir}" ${blocked.includes(resource) ? '' : 'checked'} /> ${label}</label>`;
+          };
+          return `<h3>Routing (Handel Richtungen)</h3><div class="kv">
+            <span class="k">Export</span><span class="v">${chk('exportOre', 'Erz')} ${chk('exportGoods', 'Güter')} ${chk('exportFood', 'Nahrung')}</span>
+            <span class="k">Import</span><span class="v">${chk('importOre', 'Erz')} ${chk('importGoods', 'Güter')} ${chk('importFood', 'Nahrung')}</span>
+            <span class="k">Weitere Waren · Export</span><span class="v">${NEW_TRADE_RESOURCES.map((res) => newChk(res, 'export', RESOURCE_LABELS_DE[res])).join(' ')}</span>
+            <span class="k">Weitere Waren · Import</span><span class="v">${NEW_TRADE_RESOURCES.map((res) => newChk(res, 'import', RESOURCE_LABELS_DE[res])).join(' ')}</span>
+          </div>`;
         })() : '';
         const zoneHints = b.zone
           ? zoneDevelopmentHint(colony, local, b, { planetKind: this.currentPlanetKind() })
@@ -1170,6 +1219,15 @@ class App {
         root.querySelectorAll<HTMLInputElement>('[data-routing]').forEach((box) =>
           box.addEventListener('change', () => {
             routingOf(colony)[box.dataset.routing as 'exportOre'] = box.checked;
+          }));
+        root.querySelectorAll<HTMLInputElement>('[data-routing-new]').forEach((box) =>
+          box.addEventListener('change', () => {
+            setResourceRoutingAllowed(
+              colony,
+              box.dataset.routingNew as ResourceId,
+              box.dataset.routingDir as 'export' | 'import',
+              box.checked,
+            );
           }));
         // Klick auf die Abdunklung (nicht auf die Box) schließt ebenfalls.
         root.querySelector<HTMLDivElement>('.modal-overlay')?.addEventListener('click', (ev) => {
@@ -1324,16 +1382,16 @@ class App {
     if (colony && local && this.managementOpen) {
       const c = colony;
       const activeIdx = this.state.activeColonyIndex ?? 0;
-      const tradeNow = this.tradePreview(activeIdx, c.tick + 1);
+      const tradeNow = this.tradePreview(activeIdx);
       const fs = foodSupplyInfo(c, local, tradeNow.food);
-      const bal = dailyBalance(c, local, tradeNow.ore, tradeNow.goods, tradeNow.food);
+      const bal = dailyBalance(c, local, tradeNow.ore, tradeNow.goods, tradeNow.food, this.currentPlanetKind());
       const e = energyBalance(c);
       const staff = staffingSummary(c);
       const foundingReq = this.activeFoundingRequired();
       const planetFood = PLANET_FOOD_BUILDING[this.currentPlanetKind()];
       const manualTypes: BuildingType[] = [
         'COLONY_CENTER', 'OUTPOST', 'MINE', 'POWER_PLANT', 'STORAGE', 'HYDROPONICS',
-        ...(planetFood ? [planetFood] : []), 'LOGISTICS_HUB',
+        ...(planetFood ? [planetFood] : []), ...NEW_PRODUCTION_TYPES, 'LOGISTICS_HUB',
       ];
       const buildTile = (type: BuildingType): string => {
         const def = BUILDING_DEFS[type];
@@ -1356,6 +1414,7 @@ class App {
         if (def.goodsProduce) stats.push(`⚙ +${def.goodsProduce}/Tag (−${def.oreInput ?? 3} ⬡)`);
         if (def.housing) stats.push(`🏠 +${def.housing} Wohnraum`);
         if (def.storageBonus) stats.push(`📦 +${def.storageBonus} Lager`);
+        if (def.productionType) stats.push(`🔧 ${productionRecipeSummary(def.productionType)}`);
         if (type === 'MINE') stats.push('⬡ 3–5/Tag nach Reichtum');
       const techFor: Record<BuildingType, string[]> = {
         HYDROPONICS: ['optimized_hydroponics'], GEO_HYDRO: ['optimized_hydroponics'],
@@ -1380,11 +1439,11 @@ class App {
         </div>`;
       };
       const constructionRows = c.buildings.filter((b) => isUnderConstruction(b)).map((b) => {
-        const st = buildingStatus(c, local, b);
+        const st = buildingStatus(c, local, b, this.currentPlanetKind());
         return `<div class="legend" style="grid-template-columns:1fr auto"><span><b>${st.def.labelDe}</b> (${b.x}, ${b.y}) — ${st.constructionStageLabel}, noch ${st.buildDaysRemaining}/${st.buildDaysTotal} Tag(e)</span><span class="n"><button data-cancel-build="${b.id}">Abbrechen (voll erstattet)</button></span></div>`;
       }).join('');
       const buildingRows = c.buildings.map((b) => {
-        const st = buildingStatus(c, local, b);
+        const st = buildingStatus(c, local, b, this.currentPlanetKind());
         return `<div class="legend" style="grid-template-columns:1fr auto"><span><b>${st.def.labelDe}</b> (${b.x}, ${b.y})${b.zone ? ` · ${ZONE_LABELS_DE[b.zone]} Stufe ${b.zoneLevel ?? 1}` : ''}${st.underConstruction ? ` · im Bau (${st.constructionStageLabel})` : st.reasons.length ? ` · ⚠ ${st.reasons[0]}` : ' · ✓'}</span><span class="n"><button data-building-info="${b.id}">Status</button></span></div>`;
       }).join('');
       const zoneCounts = ZONE_TYPES.map((zt) => zoneList(c).filter((z) => z.type === zt).length);
@@ -1392,6 +1451,38 @@ class App {
         const pct = cap > 0 ? Math.min(100, Math.max(0, (val / cap) * 100)) : 0;
         return `<div class="resbar-row"><span>${label}</span><div class="resbar"><div style="width:${pct.toFixed(1)}%;background:${color}"></div></div><span class="resbar-val">${Math.floor(val)} / ${cap}</span></div>`;
       };
+      const producedHere = new Set<ResourceId>();
+      for (const b of c.buildings) {
+        if (!(b.type in PRODUCTION_DEFS)) continue;
+        for (const r of Object.keys(PRODUCTION_DEFS[b.type as ProductionType].output)) producedHere.add(r as ResourceId);
+      }
+      const newResourceRows = (Object.keys(RESOURCE_LABELS_DE) as ResourceId[])
+        .filter((r) => r !== 'ore' && r !== 'goods')
+        .filter((r) => stockOf(c, r) > 0 || producedHere.has(r))
+        .map((r) => resbar(RESOURCE_LABELS_DE[r], stockOf(c, r), storageCapacity(c), RESOURCE_COLORS[r]))
+        .join('');
+      const shipmentsNow = this.state.shipments ?? [];
+      const myTile = local.parentTileIndex;
+      const colonyAtTile = (tile: number): string => {
+        const idx = this.state.colonies.findIndex((r) => r.local.parentTileIndex === tile);
+        if (idx < 0) return `Tile ${tile}`;
+        const rec = this.state.colonies[idx];
+        return `${escapeHtml(colonyDisplayName(rec.colony, idx))} (${rec.local.parentTileX}, ${rec.local.parentTileY})`;
+      };
+      const fmtShipAmount = (n: number): string => String(Math.round(n * 10) / 10);
+      const shipmentRow = (sh: typeof shipmentsNow[number], dir: 'in' | 'out'): string => {
+        const other = dir === 'in'
+          ? `von ${colonyAtTile(sh.fromTile)}`
+          : `nach ${colonyAtTile(sh.toTile)}`;
+        return `<div class="legend" style="grid-template-columns:1fr auto"><span>${TRADE_RESOURCE_LABELS_DE[sh.resource]}: ${fmtShipAmount(sh.amount)} · ${other}</span><span class="n">noch ${sh.daysRemaining} Tag(e)</span></div>`;
+      };
+      const incomingShipments = shipmentsNow.filter((sh) => sh.toTile === myTile);
+      const outgoingShipments = shipmentsNow.filter((sh) => sh.fromTile === myTile);
+      const shipmentsHtml = `
+        <h3>Sendungen (${incomingShipments.length} eingehend · ${outgoingShipments.length} ausgehend)</h3>
+        ${incomingShipments.length ? `<div><b>Eingehend</b>${incomingShipments.map((sh) => shipmentRow(sh, 'in')).join('')}</div>` : ''}
+        ${outgoingShipments.length ? `<div><b>Ausgehend</b>${outgoingShipments.map((sh) => shipmentRow(sh, 'out')).join('')}</div>` : ''}
+        ${!incomingShipments.length && !outgoingShipments.length ? '<p class="modal-ok">Keine Sendungen unterwegs.</p>' : ''}`;
       const speedBtn = (lvl: number, label: string) =>
         `<button data-mgmt-speed="${lvl}" class="${this.speedLevel === lvl ? 'active' : ''}">${label}</button>`;
       root.innerHTML = `
@@ -1416,8 +1507,10 @@ class App {
             ${resbar('⬡ Erz', c.ore, storageCapacity(c), '#f59e0b')}
             ${resbar('⚙ Güter', c.goods, storageCapacity(c), '#38bdf8')}
             ${resbar('🌿 Nahrung', fs.stock, fs.capacity, '#4ade80')}
+            ${newResourceRows}
             <canvas id="mgmt-balance-chart" width="640" height="118" style="width:100%;margin-top:6px"></canvas>
             <p><small>Tagesbilanz heute (Produktion − Verbrauch ± Handel), Balken ab der Nulllinie: grün/farbig = Überschuss, rot = Defizit.</small></p>
+            ${shipmentsHtml}
             <h3>Übersicht</h3>
             <div class="kv">
               <span class="k">Bevölkerung</span><span class="v">${c.population} / ${housingCapacity(c)} Wohnraum · ${staff.free} frei · ${staff.assigned}/${staff.required} Personal</span>
@@ -1608,8 +1701,20 @@ class App {
     if (!planet || !planet.landable) return;
     this.setStatus(`Weltgenerierung für ${planet.name} läuft (DF-Phasen) …`);
     await new Promise((r) => setTimeout(r, 30));
+    let genOptions: GenerateOptions | undefined;
+    if (this.pendingHeightMap) {
+      try {
+        const params = planetToWorldParams(planet);
+        const hm = this.pendingHeightMap;
+        const data = prepareHeightMap(hm.rgba, hm.width, hm.height, params.dimX, params.dimY);
+        genOptions = { heightMap: { data, strength: this.heightMapStrength } };
+      } catch (err) {
+        this.setStatus(`Höhenkarte ungültig: ${err instanceof Error ? err.message : err}`);
+        return;
+      }
+    }
     try {
-      this.world = enterPlanet(this.state, planet.id);
+      this.world = enterPlanet(this.state, planet.id, genOptions);
       this.selectedTile = this.state.landingTileIndex ?? null;
       this.view = 'orbit'; // Hierarchie: System -> Orbit -> Planetenoberfläche
       const w = this.world;
@@ -1658,13 +1763,21 @@ class App {
   private doTick(): void {
     const records = this.allColonies();
     if (!records.length) return;
-    // 1) Versorgungs-Handel zwischen Tor-Kolonien (vor dem Tick).
+    // 1) Transporte: Ankünfte → neue Sendungen (vor dem Tick).
     const tickDay = Math.max(...records.map((r) => r.colony.tick)) + 1;
-    const trade = applyPlanetTrade(records.map((r) => r.colony), tickDay);
+    const trade = runTradeDay(
+      records.map((r) => ({ local: r.local, colony: r.colony })),
+      this.state.shipments ?? [],
+    );
+    this.state.shipments = trade.shipments;
     // 2) Jede Kolonie tickt einzeln (lokale Regeln: Förderung/Produktion/Wachstum).
     let minedTotal = 0, producedTotal = 0, connectedTotal = 0;
-    for (const [recIdx, rec] of records.entries()) {
-      const rep = tickColony(rec.colony, rec.local, { foodTradeDelta: trade.perColonyFood.get(recIdx) ?? 0 });
+    for (const rec of records) {
+      const tile = rec.local.parentTileIndex;
+      const rep = tickColony(rec.colony, rec.local, {
+        foodTradeDelta: trade.foodTradeDelta.get(tile) ?? 0,
+        planetKind: this.currentPlanetKind(),
+      });
       minedTotal += rep.minedOre;
       producedTotal += rep.producedGoods;
       connectedTotal += rep.connectedBuildings;
@@ -1688,12 +1801,16 @@ class App {
       if (capColony) capColony.goods = Math.min(storageCapacity(capColony), capColony.goods + stationCount * STATION_GOODS_PER_DAY);
     }
     const active = activeColony(this.state);
-    const activeIdx = this.state.activeColonyIndex ?? 0;
-    const flowTxt = trade.flows.length
-      ? ` Handel: ${trade.flows.map((f) => `K${f.fromColony + 1}→K${f.toColony + 1} (${f.ore} Erz${f.goods ? `, ${f.goods} Güter` : ''}${f.food ? `, ${f.food} Nahrung` : ''})`).join(', ')}.`
+    const activeTile = active?.local.parentTileIndex ?? -1;
+    const colonyShortName = (tile: number): string => {
+      const idx = records.findIndex((r) => r.local.parentTileIndex === tile);
+      return idx >= 0 ? `K${idx + 1}` : `Tile ${tile}`;
+    };
+    const flowTxt = trade.dispatches.length
+      ? ` Versand: ${trade.dispatches.map((d) => `${colonyShortName(d.fromTile)}→${colonyShortName(d.toTile)} (${Math.round(d.amount * 10) / 10} ${TRADE_RESOURCE_LABELS_DE[d.resource]})`).join(', ')}.`
       : '';
-    const activeTradeOre = trade.perColonyOre.get(activeIdx) ?? 0;
-    const activeTradeGoods = trade.perColonyGoods.get(activeIdx) ?? 0;
+    const activeTradeOre = trade.perColonyOre.get(activeTile) ?? 0;
+    const activeTradeGoods = trade.perColonyGoods.get(activeTile) ?? 0;
     this.colonyMsg = `Tag ${active?.colony.tick ?? tickDay}: ${records.length} Kolonie(n) — gesamt +${minedTotal} Erz, +${producedTotal} Güter${activeTradeOre !== 0 || activeTradeGoods !== 0 ? ` (diese: ${activeTradeOre >= 0 ? '+' : ''}${activeTradeOre} Erz, ${activeTradeGoods >= 0 ? '+' : ''}${activeTradeGoods} Güter Handel)` : ''}; ${connectedTotal} Gebäude verbunden.${flowTxt}`;
     this.updateResourceBar();
     this.renderPanel();
@@ -1807,6 +1924,8 @@ class App {
         this.worldView.draw(this.ctx, this.world, {
           selectedTile: this.selectedTile, hoverTile: this.hoverTile, showSuitability: this.showSuitability,
           showInfluence: this.showInfluence, showColonies: this.showColonies, showRoutes: this.showRoutes,
+          showRegions: this.showRegions,
+          showPois: this.showPois,
           hydrologyOverlay: this.hydrologyOverlay,
           colonyTile: this.state.colony ? (this.state.landingTileIndex ?? null) : null,
           planetColonies: this.planetColonies(),
@@ -2162,20 +2281,20 @@ class App {
     document.getElementById('map-controls')?.classList.toggle('hidden', this.view !== 'colony');
   }
 
-  /** Handels-Vorschau (Klon-Trick): Tages-Deltas für Erz/Güter der aktiven Kolonie. */
-  private tradePreview(activeIdx: number, tickDay: number): { ore: number; goods: number; food: number } {
+  /** Handels-Vorschau: dieselbe Tageslogik auf Kopien von Beständen (inkl. stock) und Sendungen. */
+  private tradePreview(activeIdx: number): { ore: number; goods: number; food: number } {
     const records = this.state.colonies;
-    if (records.length < 2) return { ore: 0, goods: 0, food: 0 };
-    const clones = records.map((r) => ({ ...r.colony, buildings: [...r.colony.buildings], roads: [...(r.colony.roads ?? [])] }));
-    clones.forEach((cl) => { cl.planetNetwork = { ...(cl.planetNetwork ?? { connectedColonies: 0, seed: 0 }) }; });
-    // Netz-Status frisch setzen (wie refreshPlanetNetwork, aber auf Klonen)
-    const seed = this.world?.seeds.world ?? 0;
-    refreshPlanetNetwork(records.map((r, i) => ({ local: r.local, colony: clones[i] })), seed);
-    const res = applyPlanetTrade(clones, tickDay);
+    const active = records[activeIdx];
+    if (!active) return { ore: 0, goods: 0, food: 0 };
+    const res = previewTradeDay(
+      records.map((r) => ({ local: r.local, colony: r.colony })),
+      this.state.shipments ?? [],
+    );
+    const tile = active.local.parentTileIndex;
     return {
-      ore: res.perColonyOre.get(activeIdx) ?? 0,
-      goods: res.perColonyGoods.get(activeIdx) ?? 0,
-      food: res.perColonyFood.get(activeIdx) ?? 0,
+      ore: res.perColonyOre.get(tile) ?? 0,
+      goods: res.perColonyGoods.get(tile) ?? 0,
+      food: res.perColonyFood.get(tile) ?? 0,
     };
   }
 
@@ -2210,8 +2329,8 @@ class App {
     }
     // Tagesbilanzen (nächster Tick) inkl. Handels-Vorschau anzeigen: 97+4 / 97-2
     const activeIdx = this.state.activeColonyIndex ?? 0;
-    const trade = this.tradePreview(activeIdx, c.tick + 1);
-    const bal = dailyBalance(c, this.state.local, trade.ore, trade.goods, trade.food);
+    const trade = this.tradePreview(activeIdx);
+    const bal = dailyBalance(c, this.state.local, trade.ore, trade.goods, trade.food, this.currentPlanetKind());
     this.fmtDelta('res-ore-d', bal.ore);
     this.fmtDelta('res-goods-d', bal.goods);
     this.fmtDelta('res-food-d', bal.food);
@@ -2272,6 +2391,17 @@ class App {
       <div class="row" style="margin-top:12px">
         <button id="btn-fly-orbit" class="primary">🛰 Ansicht auf Planet fokussieren (dann Mausrad-Zoom)</button>
       </div>
+      ${planet.landable ? `
+      <div class="box">
+        <h3>Höhenkarte (Szenario, optional)</h3>
+        <p><small>Quadratisches PNG/JPEG: Grünkanal (0..255 → −1..+1) wird als additiver Höhenoffset (± Stärke in DF-Höheneinheiten, geklemmt auf 1..400) auf die DF-Welt gelegt. Ohne Datei bleibt die Standardgenerierung unverändert; die DF-Rejection bleibt aktiv.</small></p>
+        <div class="row"><input id="height-map-file" type="file" accept="image/png,image/jpeg" /></div>
+        <div class="row">
+          <label>Stärke ± <input id="height-map-strength" type="number" min="0" max="400" step="10" value="${this.heightMapStrength}" style="width:70px" /> Höhen</label>
+          <button id="btn-height-map-clear">Entfernen</button>
+        </div>
+        <p><small id="height-map-status">${this.pendingHeightMap ? `${escapeHtml(this.pendingHeightMap.name)} (${this.pendingHeightMap.width}×${this.pendingHeightMap.height})` : 'keine Datei'}</small></p>
+      </div>` : ''}
       <div class="row" style="margin-top:12px">
         <button id="btn-enter-planet" class="primary" ${planet.landable ? '' : 'disabled'}>Planet betreten — Welt generieren</button>
       </div>
@@ -2284,6 +2414,7 @@ class App {
       const seed = el<HTMLInputElement>('seed-input').value.trim() || randomSeedString(new Rng(Date.now() & 0xffffffff));
       this.state = newGame(seed);
       this.world = null;
+      this.pendingHeightMap = null;
       this.selectedPlanetId = null;
       this.selectedTile = null;
       this.view = 'system';
@@ -2293,6 +2424,62 @@ class App {
     });
     const enterBtn = document.getElementById('btn-enter-planet');
     if (enterBtn) enterBtn.addEventListener('click', () => void this.enterSelectedPlanet());
+    const hmFile = document.getElementById('height-map-file') as HTMLInputElement | null;
+    const hmStatus = document.getElementById('height-map-status');
+    hmFile?.addEventListener('change', (ev) => {
+      const input = ev.target as HTMLInputElement;
+      const file = input.files?.[0];
+      if (!file) return;
+      // MIME prüfen und Bild tatsächlich dekodieren (nicht nur Endung).
+      if (!file.type.startsWith('image/')) {
+        this.pendingHeightMap = null;
+        if (hmStatus) hmStatus.textContent = 'ungültige Datei (kein Bild)';
+        this.setStatus('Höhenkarte abgelehnt: Datei ist kein Bild.');
+        return;
+      }
+      void (async () => {
+        try {
+          const bitmap = await createImageBitmap(file);
+          const width = bitmap.width, height = bitmap.height;
+          if (!isSquareImage(width, height)) {
+            bitmap.close?.();
+            this.pendingHeightMap = null;
+            if (hmStatus) hmStatus.textContent = `ungültig: ${width}×${height} ist nicht quadratisch`;
+            this.setStatus('Höhenkarte abgelehnt: Bild muss quadratisch sein.');
+            return;
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width; canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('Canvas-Kontext fehlt');
+          ctx.drawImage(bitmap, 0, 0);
+          bitmap.close?.();
+          const img = ctx.getImageData(0, 0, width, height);
+          this.pendingHeightMap = {
+            rgba: img.data, width, height,
+            strength: this.heightMapStrength, name: file.name,
+          };
+          if (hmStatus) hmStatus.textContent = `${file.name} (${width}×${height})`;
+          this.setStatus(`Höhenkarte „${file.name}" geladen (${width}×${height}); Grünkanal wird bei der Weltgenerierung additiv angewandt.`);
+        } catch (err) {
+          this.pendingHeightMap = null;
+          if (hmStatus) hmStatus.textContent = 'Bild konnte nicht dekodiert werden';
+          this.setStatus(`Höhenkarte abgelehnt: ${err instanceof Error ? err.message : err}`);
+        }
+      })();
+    });
+    const hmStrength = document.getElementById('height-map-strength') as HTMLInputElement | null;
+    hmStrength?.addEventListener('change', (ev) => {
+      const v = Number((ev.target as HTMLInputElement).value);
+      this.heightMapStrength = Number.isFinite(v) ? Math.max(0, Math.min(400, v)) : 0;
+      if (this.pendingHeightMap) this.pendingHeightMap.strength = this.heightMapStrength;
+    });
+    document.getElementById('btn-height-map-clear')?.addEventListener('click', () => {
+      this.pendingHeightMap = null;
+      if (hmStatus) hmStatus.textContent = 'keine Datei';
+      if (hmFile) hmFile.value = '';
+      this.setStatus('Höhenkarte entfernt — Standardgenerierung aktiv.');
+    });
     const flyBtn = document.getElementById('btn-fly-orbit');
     if (flyBtn) flyBtn.addEventListener('click', () => {
       const p = sys.planets.find((x) => x.id === this.selectedPlanetId);
@@ -2359,11 +2546,25 @@ class App {
     const g = w.geology[idx];
     const biome = w.biomes[idx];
     const suit = landingSuitability(w, idx);
+    const breakdown = landingSuitabilityBreakdown(w, idx);
+    const pct = (v: number): string => `${Math.round(v)}`;
     const water = w.river[idx] ? 'Fluss' : w.lake[idx] ? 'See' : biome === 'OCEAN' ? 'Ozean' : '—';
     return `
       <div class="kv">
         <span class="k">Position</span><span class="v">(${idx % f.width}, ${Math.floor(idx / f.width)})</span>
         <span class="k">Biom</span><span class="v">${BIOME_LABELS_DE[biome]}</span>
+        ${(() => {
+          const reg = w.regions?.regionOfTile[idx] ?? -1;
+          if (reg < 0 || !w.regions) return '';
+          const region = w.regions.regions[reg];
+          return `<span class="k">Region</span><span class="v">${escapeHtml(region.name)} · ${BIOME_LABELS_DE[region.dominantBiome]}</span>`;
+        })()}
+        ${(() => {
+          const poi = w.pois?.find((p) => p.y * f.width + p.x === idx);
+          if (!poi) return '';
+          const reg = w.regions?.regions[poi.regionId];
+          return `<span class="k">POI</span><span class="v">${escapeHtml(poi.name)} · ${POI_DEFS[poi.kind].labelDe}${reg ? ` · ${escapeHtml(reg.name)}` : ''}</span>`;
+        })()}
         <span class="k">Elevation (DF 0–400)</span><span class="v">${f.elevation[idx]}</span>
         <span class="k">Regen</span><span class="v">${f.rainfall[idx]} / 100</span>
         <span class="k">Temperatur</span><span class="v">${f.temperature[idx]}</span>
@@ -2377,7 +2578,14 @@ class App {
       </div>
       <p>Landeignung</p>
       <div class="meter"><div style="width:${suit}%"></div></div>
-      <p style="text-align:right"><b>${suit} / 100</b></p>`;
+      <p style="text-align:right"><b>${suit} / 100</b></p>
+      <div class="kv" title="Gewichtete Teilscores der Landeignung (0–100), Ideal-Temperatur ${breakdown.idealTemperature}">
+        <span class="k">Temperatur <small>×${breakdown.weights.temperature.toFixed(2)}</small></span><span class="v">${pct(breakdown.temperature)}</span>
+        <span class="k">Höhenlage <small>×${breakdown.weights.position.toFixed(2)}</small></span><span class="v">${pct(breakdown.position)}</span>
+        <span class="k">Neigung <small>×${breakdown.weights.relief.toFixed(2)}</small></span><span class="v">${pct(breakdown.relief)}</span>
+        <span class="k">Wasser <small>×${breakdown.weights.water.toFixed(2)}</small></span><span class="v">${pct(breakdown.water)}</span>
+        <span class="k">Erz <small>×${breakdown.weights.ore.toFixed(2)}</small></span><span class="v">${pct(breakdown.ore)}</span>
+      </div>`;
   }
 
   /** Linkes Panel der Planetenoberfläche (GUI-Vorlage): Planet/Region, Geologie und die Parzelle unter Mauszeiger/Auswahl. */
@@ -2402,6 +2610,10 @@ class App {
           <span class="k">Tektonik</span><span class="v">${planet?.tectonicActivity ?? '—'} / 100</span>
           <span class="k">Gravitation</span><span class="v">${planet?.gravity ?? '—'} g</span>
           <span class="k">Subregion</span><span class="v">${idx !== null ? `#${w.subregions[idx]}` : '—'}</span>
+          <span class="k">Region</span><span class="v">${idx !== null ? (() => {
+            const reg = w.regions?.regionOfTile[idx] ?? -1;
+            return reg >= 0 && w.regions ? escapeHtml(w.regions.regions[reg].name) : '—';
+          })() : '—'}</span>
         </div>
       </div>
       ${g && idx !== null ? `
@@ -2421,6 +2633,7 @@ class App {
   private renderWorldPanel(): void {
     if (!this.world) return;
     const w = this.world;
+    const validation = w.validation ?? worldValidation(w);
     const legend = BIOME_NAMES.map((b) => `
       <div class="legend"><span class="sw" style="background:${BIOME_COLORS[b]}"></span><span>${BIOME_LABELS_DE[b]}</span><span class="n">${w.stats.biomeTiles[b]}</span></div>`).join('');
     const canLand = this.selectedTile !== null && landingSuitability(w, this.selectedTile) > 0;
@@ -2441,6 +2654,8 @@ class App {
         <label><input id="chk-influence" type="checkbox" ${this.showInfluence ? 'checked' : ''} /> Einflussgebiete (3×3)</label><br>
         <label><input id="chk-colonies" type="checkbox" ${this.showColonies ? 'checked' : ''} /> Kolonien &amp; Hauptstadtmarker</label><br>
         <label><input id="chk-routes" type="checkbox" ${this.showRoutes ? 'checked' : ''} /> Handelsrouten</label><br>
+        <label><input id="chk-regions" type="checkbox" ${this.showRegions ? 'checked' : ''} /> Regionen (Grenzen &amp; Namen)</label><br>
+        <label><input id="chk-pois" type="checkbox" ${this.showPois ? 'checked' : ''} /> POIs (Ruinen, Lager, Außenposten, Landmarken)</label><br>
         <label>Hydrologie:
           <select id="sel-hydro" ${w.hydrology ? '' : 'disabled titled="Bei geladenen Alt-Spielständen nicht verfügbar"'}>
             <option value="off" ${this.hydrologyOverlay === 'off' ? 'selected' : ''}>aus</option>
@@ -2464,6 +2679,7 @@ class App {
         <span class="k">Peaks / Vulkane</span><span class="v">${w.peaks.length} / ${w.volcanoes.length}</span>
         <span class="k">Flüsse / Seen</span><span class="v">${w.stats.riverCount} / ${w.lake ? countOnes(w.lake) : 0}</span>
         <span class="k">Subregionen</span><span class="v">${w.stats.subregionCount} (Cap ${w.params.subregionMax})</span>
+        <span class="k">Landeplätze</span><span class="v">${validation.landingSites} · beste Eignung ${validation.bestSuitability} · ${validation.landComponentCount} Landmasse(n)</span>
         <span class="k">Preset</span><span class="v">${w.params.title}</span>
       </div>
       ${(() => {
@@ -2503,6 +2719,8 @@ class App {
     bindFilter('chk-influence', (v) => { this.showInfluence = v; });
     bindFilter('chk-colonies', (v) => { this.showColonies = v; });
     bindFilter('chk-routes', (v) => { this.showRoutes = v; });
+    bindFilter('chk-regions', (v) => { this.showRegions = v; });
+    bindFilter('chk-pois', (v) => { this.showPois = v; });
     const hydroSel = document.getElementById('sel-hydro') as HTMLSelectElement | null;
     hydroSel?.addEventListener('change', (ev) => {
       this.hydrologyOverlay = (ev.target as HTMLSelectElement).value as HydrologyOverlay;
@@ -2554,6 +2772,7 @@ class App {
           <span class="k">Erzreichtum</span><span class="v">${t.oreRichness} / 100${oreTierFor(t.oreRichness) !== 'none' ? ` (${ORE_TIER_LABELS_DE[oreTierFor(t.oreRichness) as 'low' | 'mid' | 'high']})` : ' (unter Abbau-Schwelle 40)'}</span>
           <span class="k">Besonderheit</span><span class="v">${[t.flux && 'Flux', t.aquifer && 'Aquifer'].filter(Boolean).join(', ') || '—'}</span>
           <span class="k">Gewässer</span><span class="v">${t.water}</span>
+          <span class="k">Ökologie</span><span class="v">Boden ${t.fertility ?? '—'}/100 (${ecologyTierDe(t.fertility)}) · Feuchte ${t.moisture ?? '—'}/100 · Wald ${t.forestDensity ?? '—'}/100 (${ecologyTierDe(t.forestDensity)})</span>
           <span class="k">Gebäude</span><span class="v">${b ? BUILDING_DEFS[b.type].labelDe : '—'}</span>
         </div>`;
       this.renderContextBox();
@@ -2570,16 +2789,28 @@ class App {
       const r = routingOf(c);
       const chk = (id: 'exportOre' | 'exportGoods' | 'exportFood' | 'importOre' | 'importGoods' | 'importFood', label: string) =>
         `<label><input id="route-${id}" type="checkbox" ${r[id] ? 'checked' : ''} /> ${label}</label>`;
+      const newChk = (resource: ResourceId, dir: 'export' | 'import', label: string) => {
+        const blocked = (dir === 'export' ? r.blockedExport : r.blockedImport) ?? [];
+        return `<label><input id="route-${resource}-${dir}" type="checkbox" ${blocked.includes(resource) ? '' : 'checked'} /> ${label}</label>`;
+      };
       host.innerHTML = `
-        <p><b>Logistikzentrum</b> (${hovered.x}, ${hovered.y}) — ${isStaffed(c, hovered.id) ? 'besetzt: Richtlinien aktiv, Versandkapazität verdoppelt (8 Erz / 6 Güter / 8 Nahrung je Route).' : '⚠ unbesetzt (braucht 1 Personal): Standard-Richtlinien in Basis-Kapazität.'}</p>
+        <p><b>Logistikzentrum</b> (${hovered.x}, ${hovered.y}) — ${isStaffed(c, hovered.id) ? 'besetzt: Richtlinien aktiv, Versandmenge verdoppelt (Erz 8 / Güter 6 / Nahrung 8 / sonstige 4 je Tag).' : '⚠ unbesetzt (braucht 1 Personal): Standard-Richtlinien in Basis-Kapazität (Erz 4 / Güter 3 / Nahrung 4 / sonstige 2 je Tag).'}</p>
         <div class="kv">
           <span class="k">Export</span><span class="v">${chk('exportOre', 'Erz')} ${chk('exportGoods', 'Güter')} ${chk('exportFood', 'Nahrung')}</span>
           <span class="k">Import</span><span class="v">${chk('importOre', 'Erz')} ${chk('importGoods', 'Güter')} ${chk('importFood', 'Nahrung')}</span>
+          <span class="k">Weitere Waren · Export</span><span class="v">${NEW_TRADE_RESOURCES.map((res) => newChk(res, 'export', RESOURCE_LABELS_DE[res])).join(' ')}</span>
+          <span class="k">Weitere Waren · Import</span><span class="v">${NEW_TRADE_RESOURCES.map((res) => newChk(res, 'import', RESOURCE_LABELS_DE[res])).join(' ')}</span>
         </div>
         <p>Bestimmt, welche Waren/Ressourcen diese Kolonie über die Tor-Routen mit anderen Kolonien austauscht.</p>`;
       for (const id of ['exportOre', 'exportGoods', 'exportFood', 'importOre', 'importGoods', 'importFood'] as const) {
         const box = document.getElementById(`route-${id}`) as HTMLInputElement | null;
         box?.addEventListener('change', () => { routingOf(c)[id] = box.checked; });
+      }
+      for (const res of NEW_TRADE_RESOURCES) {
+        for (const dir of ['export', 'import'] as const) {
+          const box = document.getElementById(`route-${res}-${dir}`) as HTMLInputElement | null;
+          box?.addEventListener('change', () => setResourceRoutingAllowed(c, res, dir, box.checked));
+        }
       }
       return;
     }
@@ -2617,7 +2848,7 @@ class App {
       <div class="meter" style="margin:2px 0 8px"><div style="width:${Math.round(((v + 100) / 200) * 100)}%"></div></div>`;
     const notifErr = notifs.filter((n) => n.severity === 'error').length;
     const tools: Array<{ id: Tool; label: string; sub: string }> = [
-      ...(['COLONY_CENTER', 'OUTPOST', 'MINE', 'POWER_PLANT', 'STORAGE', 'HYDROPONICS', 'LOGISTICS_HUB'] as BuildingType[]).map((t) => ({
+      ...(['COLONY_CENTER', 'OUTPOST', 'MINE', 'POWER_PLANT', 'STORAGE', 'HYDROPONICS', ...NEW_PRODUCTION_TYPES, 'LOGISTICS_HUB'] as BuildingType[]).map((t) => ({
         id: t as Tool,
         label: BUILDING_DEFS[t].labelDe,
         sub: `${BUILDING_DEFS[t].costOre} Erz · ${BUILDING_DEFS[t].costGoods} Güter · ${BUILDING_DEFS[t].footprintW}×${BUILDING_DEFS[t].footprintH}`,
@@ -2701,7 +2932,7 @@ class App {
       this.researchOpen = true;
       this.renderModal();
     });
-    const fsNow = foodSupplyInfo(c, this.state.local!, this.tradePreview(this.state.activeColonyIndex ?? 0, c.tick + 1).food);
+    const fsNow = foodSupplyInfo(c, this.state.local!, this.tradePreview(this.state.activeColonyIndex ?? 0).food);
     const fsStateTxt = fsNow.rationing ? '🔴 Kritisch — Notrationierung (Verbrauch 50 %)'
       : fsNow.balance > 0 ? '🟢 Ausreichend (Wachstum möglich)'
       : fsNow.balance === 0 ? '🟡 Ausgeglichen (kein Wachstum)'

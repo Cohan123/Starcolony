@@ -5,10 +5,12 @@ import {
   energyBalance, staffedBuildingIds, staffingSummary, isStaffed, freeColonists, finishConstruction,
   BUILDING_DEFS, type ColonyState,
 } from '../src/colony/simulation';
-import { applyPlanetTrade } from '../src/planet/planetNetwork';
+import { runTradeDay } from '../src/planet/planetNetwork';
 import { routingOf } from '../src/colony/simulation';
 
-function syntheticMap(overrides: (t: LocalTile) => Partial<LocalTile> = () => ({})): LocalMap {
+function syntheticMap(
+  overrides: (t: LocalTile) => Partial<LocalTile> = () => ({}), parentX = 0, parentY = 0,
+): LocalMap {
   const tiles: LocalTile[] = [];
   for (let y = 0; y < 14; y++) for (let x = 0; x < 14; x++) {
     const base: LocalTile = {
@@ -19,8 +21,8 @@ function syntheticMap(overrides: (t: LocalTile) => Partial<LocalTile> = () => ({
     tiles.push({ ...base, ...overrides(base) });
   }
   return {
-    width: 14, height: 14, parentTileIndex: 0, parentTileX: 0, parentTileY: 0,
-    parentBiome: 'GRASSLAND', tiles,
+    width: 14, height: 14, parentTileIndex: parentY * 129 + parentX,
+    parentTileX: parentX, parentTileY: parentY, parentBiome: 'GRASSLAND', tiles,
   };
 }
 
@@ -137,22 +139,22 @@ describe('Personalbedarf der Gebäude', () => {
     expect(bal2.ore).toBeGreaterThan(bal.ore); // nur Förderung übrig
   });
 
-  it('Unbesetztes Logistikzentrum: Basis-Kapacity + Standard-Routing trotz Sperre', () => {
-    const local = syntheticMap();
+  it('Unbesetztes Logistikzentrum: Basis-Kapazität + Standard-Routing trotz Sperre', () => {
+    const localA = syntheticMap();
+    const localB = syntheticMap(() => ({}), 2, 0);
     const rich = newColony();
     const poor = newColony();
-    expect(placeBuilding(rich, local, 'LOGISTICS_HUB', 0, 6).ok).toBe(true);
-    expect(placeBuilding(poor, local, 'LOGISTICS_HUB', 0, 6).ok).toBe(true);
+    expect(placeBuilding(rich, localA, 'LOGISTICS_HUB', 0, 6).ok).toBe(true);
+    expect(placeBuilding(poor, localB, 'LOGISTICS_HUB', 0, 6).ok).toBe(true);
+    rich.roads = [{ x: 0, y: 6 }];
+    poor.roads = [{ x: 0, y: 6 }];
     rich.ore = 90; rich.goods = 80;
     poor.ore = 2; poor.goods = 8;
-    rich.planetNetwork = { connectedColonies: 1, seed: 1 };
-    poor.planetNetwork = { connectedColonies: 1, seed: 2 };
-    // Beide Hubs unbesetzt (pop reicht nicht: rich pop6 -> Hub ist Prio 4 nach ... hier einziges Gebäude -> besetzt!)
-    // -> Personal auf 1 setzen: Hubs unbesetzt, Basis-Regeln (Export offen trotz Sperre)
+    // Hubs bleiben im Bau (unbesetzt) -> Standard-Richtlinien, Basis-Kapazität.
     rich.population = 1; poor.population = 1;
     routingOf(rich).exportOre = false;
-    const flows = applyPlanetTrade([rich, poor], 1).flows;
-    const oreFlow = flows.reduce((s, f) => s + f.ore, 0);
+    const res = runTradeDay([{ local: localA, colony: rich }, { local: localB, colony: poor }], []);
+    const oreFlow = res.dispatches.filter((d) => d.resource === 'ore').reduce((s, d) => s + d.amount, 0);
     expect(oreFlow).toBeGreaterThan(0);
     expect(oreFlow).toBeLessThanOrEqual(4); // Basis statt verdoppelt
   });

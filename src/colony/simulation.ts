@@ -8,13 +8,38 @@
  * für die Kopfzeile (Erz/Güter/Nahrung/Energie) ohne Mutation.
  */
 import type { LocalMap } from '../local/localMap';
+import type { PlanetKind } from './zones';
+import {
+  PRODUCTION_DEFS, runProduction,
+  type ProductionDef, type ProductionType, type ResourceId, type Stock,
+} from './production';
 import { surfaceLevelForElevation } from '../ui/zlevels';
+
+export type { PlanetKind } from './zones';
+export type { ProductionType, ResourceId, Stock } from './production';
+
+/** Handelbare Waren: Erz/Güter/Nahrung plus alle Waren aus production.ts. */
+export type TradeResource = ResourceId | 'food';
+
+/** Alle handelbaren Waren in fester Reihenfolge (deterministische Planung). */
+export const TRADE_RESOURCES: TradeResource[] = [
+  'ore', 'goods', 'food',
+  'preciousOre', 'crystals', 'sand', 'water', 'gas', 'crops',
+  'metal', 'alloy', 'preciousMetal', 'chemicals', 'electronics', 'luxury',
+];
+
+/** Neue Waren (ohne Erz/Güter/Nahrung) für Routing-Sperrlisten und Anzeige. */
+export const NEW_TRADE_RESOURCES: ResourceId[] = [
+  'preciousOre', 'crystals', 'sand', 'water', 'gas', 'crops',
+  'metal', 'alloy', 'preciousMetal', 'chemicals', 'electronics', 'luxury',
+];
 
 export type BuildingType = 'MINE' | 'FACTORY' | 'POWER_PLANT' | 'STORAGE' | 'HABITAT' | 'HYDROPONICS' | 'LOGISTICS_HUB' | 'COLONY_CENTER' | 'OUTPOST'
   | 'RES_HOUSE' | 'RES_APARTMENT' | 'RES_TOWER'
   | 'COM_KIOSK' | 'COM_STORE' | 'COM_MARKET' | 'COM_MALL'
   | 'IND_WORKSHOP' | 'IND_COMPLEX' | 'IND_HUB'
-  | 'GEO_HYDRO' | 'CLIMATE_GREENHOUSE' | 'FARM' | 'ALGAE_FARM' | 'THERMAL_GREENHOUSE';
+  | 'GEO_HYDRO' | 'CLIMATE_GREENHOUSE' | 'FARM' | 'ALGAE_FARM' | 'THERMAL_GREENHOUSE'
+  | ProductionType;
 
 /** Nahrungsertrag des Koloniezentrums (Hauptstadt, nur 1× pro Planet). */
 export const CAPITAL_FOOD_PER_DAY = 2;
@@ -36,17 +61,60 @@ export interface RoutingPolicy {
   importGoods: boolean;
   exportFood: boolean;
   importFood: boolean;
+  /** Optionale Sperrlisten für die neuen Waren; fehlt = alles erlaubt. */
+  blockedExport?: ResourceId[];
+  blockedImport?: ResourceId[];
 }
 
 export const DEFAULT_ROUTING: RoutingPolicy = {
   exportOre: true, exportGoods: true, importOre: true, importGoods: true, exportFood: true, importFood: true,
 };
 
+/** Routing lesen, ohne den Zustand zu verändern (reine Planung/Anzeige). */
+export function routingRead(s: ColonyState): RoutingPolicy {
+  return { ...DEFAULT_ROUTING, ...(s.routing ?? {}) };
+}
+
 /** Routing einer Kolonie (migriert alte Stände auf Defaults). */
 export function routingOf(s: ColonyState): RoutingPolicy {
   if (!s.routing) s.routing = { ...DEFAULT_ROUTING };
   else s.routing = { ...DEFAULT_ROUTING, ...s.routing };
   return s.routing;
+}
+
+/** Wirksame Richtlinien: nur mit besetztem Logistikzentrum, sonst Standard (alles erlaubt). */
+export function activeRoutingRead(s: ColonyState): RoutingPolicy {
+  return hasStaffedLogisticsHub(s) ? routingRead(s) : DEFAULT_ROUTING;
+}
+
+export function canExportResource(s: ColonyState, resource: TradeResource): boolean {
+  const r = activeRoutingRead(s);
+  if (resource === 'ore') return r.exportOre;
+  if (resource === 'goods') return r.exportGoods;
+  if (resource === 'food') return r.exportFood;
+  return !(r.blockedExport ?? []).includes(resource);
+}
+
+export function canImportResource(s: ColonyState, resource: TradeResource): boolean {
+  const r = activeRoutingRead(s);
+  if (resource === 'ore') return r.importOre;
+  if (resource === 'goods') return r.importGoods;
+  if (resource === 'food') return r.importFood;
+  return !(r.blockedImport ?? []).includes(resource);
+}
+
+/** Einen Routing-Schalter für eine neue Ware setzen (Sperrliste pflegen). */
+export function setResourceRoutingAllowed(
+  s: ColonyState, resource: ResourceId, dir: 'export' | 'import', allowed: boolean,
+): void {
+  const r = routingOf(s);
+  const key = dir === 'export' ? 'blockedExport' : 'blockedImport';
+  const current = r[key] ?? [];
+  const next = allowed
+    ? current.filter((x) => x !== resource)
+    : current.includes(resource) ? current : [...current, resource];
+  if (next.length) r[key] = next;
+  else delete r[key];
 }
 
 /** Nahrung pro Hydroponik-Gebäude und Tag (bei Straßenverbindung). */
@@ -82,10 +150,74 @@ export interface BuildingDef {
   jobs?: number;
   /** Nur auf diesem Planetentyp baubar (s. zones.ts PlanetKind; undefined = überall). */
   requiredPlanetKind?: string;
+  /** Neue Förder-/Produktionsstätte: Verweis auf den Eintrag in PRODUCTION_DEFS. */
+  productionType?: ProductionType;
   description: string;
 }
 
+/** Deutsche Anzeigenamen der neuen Handelswaren (Erz/Güter sind Bestandsfelder). */
+export const RESOURCE_LABELS_DE: Record<ResourceId, string> = {
+  ore: 'Erz', preciousOre: 'Edelmetallerz', crystals: 'Kristalle', sand: 'Sand', water: 'Wasser', gas: 'Gas', crops: 'Nutzpflanzen',
+  metal: 'Metall', alloy: 'Legierung', preciousMetal: 'Edelmetall', chemicals: 'Chemikalien', electronics: 'Elektronik',
+  goods: 'Güter', luxury: 'Luxuswaren',
+};
+
+/** Anzeigenamen inklusive Nahrung für Handel/Sendungen. */
+export const TRADE_RESOURCE_LABELS_DE: Record<TradeResource, string> = {
+  ...RESOURCE_LABELS_DE,
+  food: 'Nahrung',
+};
+
+const PLANET_KIND_LABELS_DE: Record<PlanetKind, string> = {
+  ROCKY: 'Steinplanet', LAVA: 'Lava-Planet', DESERT: 'Wüstenplanet', ICE: 'Eisplanet', EARTH_LIKE: 'Erdähnlicher Planet', OCEAN: 'Ozeanplanet',
+};
+
+const PRODUCTION_INPUT_KEYS: ResourceId[] = ['ore', 'goods', 'preciousOre', 'crystals', 'sand', 'water', 'gas', 'crops', 'metal', 'alloy', 'preciousMetal', 'chemicals', 'electronics', 'luxury'];
+
+function formatStockDe(stock: Stock): string {
+  return PRODUCTION_INPUT_KEYS
+    .filter((r) => (stock[r] ?? 0) > 0)
+    .map((r) => `${stock[r]} ${RESOURCE_LABELS_DE[r]}`)
+    .join(' + ') || '—';
+}
+
+/** Deutsche Beschreibung aus PRODUCTION_DEFS abgeleitet (keine doppelten Werte). */
+function describeProductionDef(p: ProductionDef): string {
+  const recipe = Object.keys(p.input).length > 0
+    ? `Verarbeitet ${formatStockDe(p.input)} → ${formatStockDe(p.output)} pro Tag`
+    : `Fördert ${formatStockDe(p.output)} pro Tag`;
+  const yields = p.planetYield
+    ? ` Ertrag je Planetentyp: ${Object.entries(p.planetYield).map(([k, f]) => `${PLANET_KIND_LABELS_DE[k as PlanetKind]} ×${f}`).join(', ')}.`
+    : '';
+  return `${recipe} (Grundfläche ${p.size[0]}×${p.size[1]}, ${p.workers} Arbeiter, ${p.energy} Energie, Bauzeit ${p.buildDays} Tage, Straßenverbindung nötig).${yields}`;
+}
+
+const PRODUCTION_BUILDING_DEFS: Record<ProductionType, BuildingDef> = Object.fromEntries(
+  (Object.keys(PRODUCTION_DEFS) as ProductionType[]).map((pt) => {
+    const p = PRODUCTION_DEFS[pt];
+    const def: BuildingDef = {
+      type: pt,
+      labelDe: p.name,
+      costOre: p.cost.ore,
+      costGoods: p.cost.goods,
+      energyUse: p.energy,
+      energyProduce: 0,
+      foodProduce: 0,
+      populationUse: p.workers,
+      storageBonus: 0,
+      housing: 0,
+      footprintW: p.size[0],
+      footprintH: p.size[1],
+      buildDays: p.buildDays,
+      productionType: pt,
+      description: describeProductionDef(p),
+    };
+    return [pt, def];
+  }),
+) as Record<ProductionType, BuildingDef>;
+
 export const BUILDING_DEFS: Record<BuildingType, BuildingDef> = {
+  ...PRODUCTION_BUILDING_DEFS,
   MINE: { type: 'MINE', labelDe: 'Mine', costOre: 10, costGoods: 5, energyUse: 2, energyProduce: 0, foodProduce: 0, populationUse: 1, storageBonus: 0, housing: 0, footprintW: 2, footprintH: 2, buildDays: 2, description: 'Fördert Erz (2×2). Benötigt Ankerfeld mit Erzreichtum ≥ 40, Straßenverbindung und 1 Arbeiter. Ertrag nach Erzreichtum: 40–59 → 3, 60–79 → 4, 80–100 → 5 Erz/Tag.' },
   FACTORY: { type: 'FACTORY', labelDe: 'Fabrik', costOre: 25, costGoods: 10, energyUse: 3, energyProduce: 0, foodProduce: 0, populationUse: 2, storageBonus: 0, housing: 0, footprintW: 4, footprintH: 4, buildDays: 4, goodsProduce: 2, oreInput: 3, jobs: 2, description: 'Verarbeitet 3 Erz → 2 Güter pro Tag (nur bei Energieüberschuss, Straßenverbindung und 2 Arbeitern). Grundfläche 4×4.' },
   POWER_PLANT: { type: 'POWER_PLANT', labelDe: 'Kraftwerk', costOre: 15, costGoods: 15, energyUse: 0, energyProduce: 12, foodProduce: 0, populationUse: 2, storageBonus: 0, housing: 0, footprintW: 4, footprintH: 4, buildDays: 3, description: 'Erzeugt 12 Energie pro Tag (braucht 2 Personal). Grundfläche 4×4.' },
@@ -218,7 +350,12 @@ export function hasLogisticsHub(s: ColonyState): boolean {
 
 /** Personal-Zuteilung: Backbone zuerst (Energie/Nahrung), dann Förderung/Produktion/Logistik. */
 const STAFF_PRIORITY: Record<BuildingType, number> = {
-  POWER_PLANT: 0, HYDROPONICS: 1, GEO_HYDRO: 1, CLIMATE_GREENHOUSE: 1, FARM: 1, ALGAE_FARM: 1, THERMAL_GREENHOUSE: 1, MINE: 2, FACTORY: 3, IND_WORKSHOP: 3, IND_COMPLEX: 3, IND_HUB: 3, LOGISTICS_HUB: 4, COM_KIOSK: 4, COM_STORE: 4, COM_MARKET: 4, COM_MALL: 4, STORAGE: 5, HABITAT: 6, RES_HOUSE: 6, RES_APARTMENT: 6, RES_TOWER: 6, COLONY_CENTER: 6, OUTPOST: 6,
+  POWER_PLANT: 0, HYDROPONICS: 1, GEO_HYDRO: 1, CLIMATE_GREENHOUSE: 1, FARM: 1, ALGAE_FARM: 1, THERMAL_GREENHOUSE: 1,
+  MINE: 2, PRECIOUS_MINE: 2, CRYSTAL_MINE: 2, SAND_PIT: 2, WATER_EXTRACTOR: 2, GAS_EXTRACTOR: 2, PLANTATION: 2,
+  FACTORY: 3, IND_WORKSHOP: 3, IND_COMPLEX: 3, IND_HUB: 3,
+  SMELTER: 3, ALLOY_WORKS: 3, PRECIOUS_REFINERY: 3, CHEMICAL_PLANT: 3, ELECTRONICS_PLANT: 3, CONSUMER_FACTORY: 3, LUXURY_WORKSHOP: 3,
+  LOGISTICS_HUB: 4, COM_KIOSK: 4, COM_STORE: 4, COM_MARKET: 4, COM_MALL: 4, STORAGE: 5,
+  HABITAT: 6, RES_HOUSE: 6, RES_APARTMENT: 6, RES_TOWER: 6, COLONY_CENTER: 6, OUTPOST: 6,
 };
 
 /**
@@ -338,6 +475,8 @@ export interface ColonyState {
   goods: number;
   /** Nahrung (Lager-Deckel wie Erz/Güter). Fehlt in alten Ständen → Startvorrat beim Migrieren. */
   food: number;
+  /** Neue Waren (fehlendes Feld in Alt-Ständen = 0); Erz/Güter bleiben in `ore`/`goods`. */
+  stock?: Partial<Record<ResourceId, number>>;
   population: number;
   buildings: PlacedBuilding[];
   /** Straßen-Zellen (1×1, Kosten in `ROAD_COST_ORE`). Ältere Spielstände: Feld fehlt → wird per `roadList` migriert. */
@@ -346,8 +485,8 @@ export interface ColonyState {
   rails?: RoadCell[];
   /**
    * Interplanetare Anbindung dieser Kolonie (wird beim Laden/Landen nach
-   * `planetNetwork.ts` gesetzt; fehlt in alten Spielständen). Feuert den
-   * Versorgungs-Handel (`applyPlanetTrade` vor dem Tick, s. tickColony).
+   * `planetNetwork.ts` gesetzt; fehlt in alten Spielständen). Grundlage der
+   * Tor-Routen (Transporte laufen über `runTradeDay` vor dem Tick).
    */
   planetNetwork?: { connectedColonies: number; seed: number };
   /** Handels-Richtlinien (Logistikzentrum); Defaults s. DEFAULT_ROUTING. */
@@ -428,6 +567,28 @@ export function removeManualRoute(s: ColonyState, routeId: number): boolean {
 export function foodOf(s: ColonyState): number {
   if (typeof s.food !== 'number') s.food = START_FOOD;
   return s.food;
+}
+
+/** Gemeinsamer Bestands-Zugriff (lesen): Erz/Güter/Nahrung und neue Waren aus `stock` (fehlt = 0). */
+export function getStock(s: ColonyState, resource: TradeResource): number {
+  if (resource === 'ore') return s.ore;
+  if (resource === 'goods') return s.goods;
+  if (resource === 'food') return typeof s.food === 'number' ? s.food : START_FOOD;
+  return s.stock?.[resource] ?? 0;
+}
+
+/** Gemeinsamer Bestands-Zugriff (schreiben): kapselt Felder und `stock`. */
+export function setStock(s: ColonyState, resource: TradeResource, value: number): void {
+  if (resource === 'ore') { s.ore = value; return; }
+  if (resource === 'goods') { s.goods = value; return; }
+  if (resource === 'food') { s.food = value; return; }
+  if (!s.stock) s.stock = {};
+  s.stock[resource] = value;
+}
+
+/** Bestand einer Ware (Alt-API für ResourceId; nutzt den gemeinsamen Zugriff). */
+export function stockOf(s: ColonyState, resource: ResourceId): number {
+  return getStock(s, resource);
 }
 
 /** Deterministischer Tick-Hash für Handels-Ereignisse (kein Math.random). */
@@ -792,7 +953,8 @@ export interface TickReport {
 }
 
 /** Ein Tag Simulationszeit. Mutiert den Zustand deterministisch. */
-export function tickColony(s: ColonyState, local: LocalMap, opts?: { foodTradeDelta?: number }): TickReport {
+export function tickColony(s: ColonyState, local: LocalMap, opts?: { foodTradeDelta?: number; planetKind?: PlanetKind }): TickReport {
+  const planetKind: PlanetKind = opts?.planetKind ?? 'EARTH_LIKE';
   s.tick++;
   // Baufortschritt: Baustellen rücken um einen Tag vor (im Pause-Modus ohne
   // Tick bleibt ein frisch platziertes Gebäude in Stufe „Bodenplatten").
@@ -809,7 +971,7 @@ export function tickColony(s: ColonyState, local: LocalMap, opts?: { foodTradeDe
     return members.some((id) => { const mb = s.buildings.find((b) => b.id === id); return mb?.type === 'MINE' && !isUnderConstruction(mb); });
   };
   // Interplanetarer Handel läuft getrennt VOR dem Tick
-  // (`applyPlanetTrade` in planetNetwork.ts, mit eigenem Bericht);
+  // (`runTradeDay` in planetNetwork.ts, mit eigenem Bericht);
   // der Tick selbst meldet tradeGoods=0 (Felder/Netz bleiben global).
   const tradeGoods = 0;
 
@@ -838,6 +1000,26 @@ export function tickColony(s: ColonyState, local: LocalMap, opts?: { foodTradeDe
         produced += def.goodsProduce;
       }
     }
+  }
+  // Neue Förder- und Produktionsstätten (production.ts): nur fertige, besetzte,
+  // verbundene Gebäude bei Energiebilanz >= 0, in Bau-Reihenfolge; Förderer laufen zuerst.
+  const activeProduction: ProductionType[] = [];
+  if (net >= 0) {
+    for (const b of s.buildings) {
+      if (!(b.type in PRODUCTION_DEFS)) continue;
+      if (!staffed.has(b.id) || !connected.has(b.id)) continue;
+      activeProduction.push(b.type as ProductionType);
+    }
+  }
+  if (activeProduction.length) {
+    const merged: Stock = { ...(s.stock ?? {}), ore: s.ore, goods: s.goods };
+    const next = runProduction(merged, activeProduction, planetKind, cap);
+    s.ore = Math.max(0, Math.min(cap, next.ore ?? s.ore));
+    s.goods = Math.max(0, Math.min(cap, next.goods ?? s.goods));
+    const rest: Stock = { ...next };
+    delete rest.ore;
+    delete rest.goods;
+    s.stock = rest;
   }
   // Gewerbezonen: Warenversorgung verbraucht Güter (voll besetzt + verbunden), sonst unversorgt.
   for (const b of s.buildings) {
@@ -910,56 +1092,32 @@ export interface DailyBalance {
  */
 export function dailyBalance(
   s: ColonyState, local: LocalMap, tradeOre = 0, tradeGoodsDelta = 0, tradeFoodDelta = 0,
+  planetKind: PlanetKind = 'EARTH_LIKE',
 ): DailyBalance {
-  const { connected, componentOf, components } = roadComponents(s);
-  const compHasMine = (buildingId: number): boolean => {
-    const members = components.get(componentOf.get(buildingId)!) ?? [];
-    return members.some((id) => { const mb = s.buildings.find((b) => b.id === id); return mb?.type === 'MINE' && !isUnderConstruction(mb); });
+  // Exakt dieselbe Rechnung wie der Tick, nur auf einer Kopie des Bestands —
+  // Handelsdeltas werden wie im echten Ablauf (runTradeDay vor dem Tick)
+  // auf die Kopie angewendet, der Tick selbst läuft unverändert.
+  const foodBefore = typeof s.food === 'number' ? s.food : START_FOOD;
+  const probe: ColonyState = {
+    ...s,
+    ore: Math.max(0, s.ore + tradeOre),
+    goods: Math.max(0, s.goods + tradeGoodsDelta),
+    food: Math.max(0, foodBefore + tradeFoodDelta),
+    buildings: s.buildings.map((b) => ({ ...b })),
+    roads: s.roads.map((r) => ({ ...r })),
+    rails: s.rails?.map((r) => ({ ...r })),
+    zones: s.zones?.map((z) => ({ ...z })),
+    manualRoutes: s.manualRoutes?.map((r) => ({ ...r })),
+    research: s.research ? [...s.research] : undefined,
+    routing: s.routing ? { ...s.routing } : undefined,
+    stock: s.stock ? { ...s.stock } : undefined,
   };
-  const staffed = staffedBuildingIds(s);
-  let mined = 0;
-  for (const b of s.buildings) {
-    if (b.type !== 'MINE' || !connected.has(b.id) || !staffed.has(b.id)) continue;
-    mined += mineYieldPerDay(local.tiles[b.y * local.width + b.x].oreRichness);
-  }
-  const { net } = energyBalance(s);
-  let orePool = s.ore + mined + tradeOre;
-  let factoryOre = 0, produced = 0;
-  if (net >= 0) {
-    for (const b of s.buildings) {
-      const def = BUILDING_DEFS[b.type];
-      if (!def.goodsProduce || !connected.has(b.id) || !compHasMine(b.id) || !staffed.has(b.id)) continue;
-      const input = def.oreInput ?? 3;
-      if (orePool >= input) { orePool -= input; factoryOre += input; produced += def.goodsProduce; }
-    }
-  }
-  let commercialGoods = 0;
-  let goodsPool = s.goods + produced + tradeGoodsDelta;
-  for (const b of s.buildings) {
-    const def = BUILDING_DEFS[b.type];
-    if (!def.goodsInput || !connected.has(b.id) || !staffed.has(b.id)) continue;
-    if (goodsPool >= def.goodsInput) { goodsPool -= def.goodsInput; commercialGoods += def.goodsInput; }
-  }
-  // Nahrung: Bilanz bindend für Wachstum (nur > 0), Notrationierung wie im Tick projiziert.
-  const foodProd = connectedFood(s, connected, staffed) + passiveFoodBonus(s);
-  const normalConsumption = s.population * FOOD_PER_COLONIST;
-  const stockProj = Math.max(0, foodOf(s) + foodProd + tradeFoodDelta);
-  const rationingProj = s.emergencyRationing
-    ? stockProj < normalConsumption * 2
-    : stockProj < normalConsumption;
-  const foodBalance = foodProd + tradeFoodDelta - normalConsumption;
-  const growthGoods = (
-    !rationingProj && foodBalance > 0
-    && s.buildings.some((b) => BUILDING_DEFS[b.type].housing > 0 && connected.has(b.id) && !isUnderConstruction(b))
-    && s.population < housingCapacity(s) && goodsPool >= 1
-  ) ? 1 : 0;
-  const needed = normalConsumption * (rationingProj ? 0.5 : 1);
-  const eaten = Math.min(stockProj, needed);
+  const rep = tickColony(probe, local, { foodTradeDelta: tradeFoodDelta, planetKind });
   return {
-    ore: mined + tradeOre - factoryOre,
-    goods: produced - growthGoods - commercialGoods + tradeGoodsDelta,
-    food: foodProd + tradeFoodDelta - eaten,
-    energy: net,
+    ore: probe.ore - s.ore,
+    goods: probe.goods - s.goods,
+    food: probe.food - foodBefore,
+    energy: rep.energyNet,
   };
 }
 
@@ -1007,7 +1165,7 @@ function connectedFood(s: ColonyState, connected: Set<number>, staffed?: Set<num
 
 // ---------- Gebäude-Status & Kolonie-Meldungen (reine Ableitung, kein Zustand) ----------
 
-export type ProducedKind = 'ore' | 'goods' | 'food' | 'energy';
+export type ProducedKind = 'ore' | 'goods' | 'food' | 'energy' | Exclude<ResourceId, 'ore' | 'goods'>;
 
 export interface BuildingStatus {
   building: PlacedBuilding;
@@ -1046,7 +1204,9 @@ export interface BuildingStatus {
  * und ohne den Tag selbst auszuführen (Fabrik-Erzvorrat = aktueller
  * Lagerbestand, ohne Förderung desselben Tages).
  */
-export function buildingStatus(s: ColonyState, local: LocalMap, building: PlacedBuilding): BuildingStatus {
+export function buildingStatus(
+  s: ColonyState, local: LocalMap, building: PlacedBuilding, planetKind: PlanetKind = 'EARTH_LIKE',
+): BuildingStatus {
   const def = BUILDING_DEFS[building.type];
   const { connected, componentOf, components } = roadComponents(s);
   const staffedSet = staffedBuildingIds(s);
@@ -1161,6 +1321,35 @@ export function buildingStatus(s: ColonyState, local: LocalMap, building: Placed
       special = 'Außenposten-Kolonie (passiv, ohne Personal/Straße)';
       break;
     }
+    default: {
+      const pt = def.productionType;
+      if (!pt) break;
+      const p: ProductionDef = PRODUCTION_DEFS[pt];
+      const factor = p.planetYield?.[planetKind] ?? 1;
+      const inputs = (Object.entries(p.input) as [ResourceId, number][]).filter(([, n]) => n > 0);
+      const outputs = (Object.entries(p.output) as [ResourceId, number][]).filter(([, n]) => n > 0);
+      const primaryOut = outputs[0]?.[0];
+      nominalPerDay = Math.round((outputs[0]?.[1] ?? 0) * factor * 100) / 100;
+      producedKind = primaryOut ?? null;
+      const net = energyBalance(s).net;
+      if (net < 0) reasons.push(`Energiemangel (Bilanz ${net}/Tag)`);
+      for (const [rid, n] of inputs) {
+        const have = stockOf(s, rid);
+        if (have < n) reasons.push(`Nur ${Math.floor(have)} ${RESOURCE_LABELS_DE[rid]} auf Lager (${n} nötig)`);
+      }
+      const capNow = storageCapacity(s);
+      if (outputs.length > 0 && outputs.every(([rid]) => stockOf(s, rid) >= capNow)) {
+        reasons.push(`Lager voll — ${RESOURCE_LABELS_DE[outputs[0][0]]} ${Math.floor(capNow)}/${capNow}`);
+      }
+      productionPerDay = reasons.length === 0 ? nominalPerDay : 0;
+      const recipe = inputs.length > 0
+        ? `Verarbeitet ${inputs.map(([r, n]) => `${n} ${RESOURCE_LABELS_DE[r]}`).join(' + ')} → ${outputs.map(([r, n]) => `${Math.round(n * factor * 100) / 100} ${RESOURCE_LABELS_DE[r]}`).join(' + ')}/Tag`
+        : `Fördert ${outputs.map(([r, n]) => `${Math.round(n * factor * 100) / 100} ${RESOURCE_LABELS_DE[r]}`).join(' + ')}/Tag`;
+      special = factor !== 1
+        ? `${recipe} (${PLANET_KIND_LABELS_DE[planetKind]}-Faktor ×${factor})`
+        : recipe;
+      break;
+    }
   }
 
   return {
@@ -1209,7 +1398,7 @@ const SEVERITY_ORDER: Record<NotificationSeverity, number> = { error: 0, warning
  */
 export function colonyNotifications(
   s: ColonyState, local: LocalMap,
-  opts?: { foundingRequired?: BuildingType | null; tradeFoodDelta?: number },
+  opts?: { foundingRequired?: BuildingType | null; tradeFoodDelta?: number; planetKind?: PlanetKind },
 ): ColonyNotification[] {
   const out: ColonyNotification[] = [];
   const push = (n: ColonyNotification) => out.push(n);
@@ -1257,8 +1446,9 @@ export function colonyNotifications(
     });
   }
 
+  const planetKind = opts?.planetKind ?? 'EARTH_LIKE';
   for (const b of s.buildings) {
-    const st = buildingStatus(s, local, b);
+    const st = buildingStatus(s, local, b, planetKind);
     for (const reason of st.reasons) {
       if (reason.startsWith('Im Bau:')) continue; // Baufortschritt ist kein Mangel (Statusfenster zeigt ihn)
       push({

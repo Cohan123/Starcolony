@@ -28,9 +28,14 @@ src/worldgen/  params.ts (DF-Schema + exakte Presets), fields.ts (Feldkern,
                Schnittstelle FieldGenerator), biomes.ts, hydrology.ts
                (Priority-Flood, Flow Accumulation, Seen, Flussnetz),
                rivers.ts (Kompat-Fassade), geology.ts (DF-Gesteinsliste),
-               rejection.ts (24 DF-Gründe),
+               rejection.ts (24 DF-Gründe), validation.ts (Welt-Validator),
+               landing.ts (Landeignung + Teilscores),
+               regions.ts/namePools.ts (benannte Regionen),
+               pois.ts/poiDefs.ts (POIs, rein visuell),
+               mapImport.ts (optionaler Höhenkarten-Import),
                generator.ts (DF-Phasen-Treiber + Rejection-Schleife)
-src/local/     localMap.ts — Tile-Expansion der Embark-Karte (konsistent)
+src/local/     localMap.ts — Tile-Expansion der Embark-Karte (konsistent),
+               ecology.ts — lokale, rein visuelle Ökologieschicht
 src/colony/    simulation.ts — Gebäude, Energie, Produktion, Ticks
 src/save/      savegame.ts — vollständiger Spielstand (JSON)
 src/ui/        systemView.ts, worldView.ts, colonyView.ts (Canvas),
@@ -265,6 +270,11 @@ gekennzeichneter, austauschbarer Ersatz (`ProvisionalMeshFieldGenerator`)
 hinter der `FieldGenerator`-Schnittstelle implementiert. Details und
 Entscheidungslage: [`docs/REA_GAPS.md`](docs/REA_GAPS.md),
 Architektur: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Erweiterungen nach der DF-Rejection (Welt-Validator mit garantierter
+Landeplatz-Prüfung, verfeinerte Landeignung, benannte Regionen, rein visuelle
+POIs, optionaler Höhenkarten-Import Variante A, lokale Ökologie; Bodenrouten
+geparkt, Shuttle-Direktrouten bleiben Hauptlogistik; Referenz-Hashes):
+[`docs/worldgen-extensions.md`](docs/worldgen-extensions.md).
 Gebündelte Analyse & Sitzungsverlauf:
 [`docs/dwarf-fortress-decompile/`](docs/dwarf-fortress-decompile/README.md)
 (DF-Funde, Evidenz-Exporte, Umsetzung, Session 2026-12-09).

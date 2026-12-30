@@ -887,6 +887,219 @@ export function drawBuildingArt(ctx: CanvasRenderingContext2D, b: PlacedBuilding
       blob(ctx, X(0.89), Y(0.75), w * 0.028, '#f59e0b');
       break;
     }
+    case 'PRECIOUS_MINE': {
+      // Top-Down Edelmetallmine: dunkle Grube mit goldenen Adern und Förderplattform.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      frect(ctx, X(0.08), Y(0.1), w * 0.84, h * 0.8, '#4a3b2a');
+      frect(ctx, X(0.32), Y(0.34), w * 0.56, h * 0.52, '#2e251c');
+      for (const [fx, fy] of [[0.18, 0.3], [0.26, 0.68], [0.78, 0.24], [0.72, 0.74]] as const) {
+        fpoly(ctx, [[X(fx), Y(fy)], [X(fx + 0.1), Y(fy + 0.05)], [X(fx + 0.07), Y(fy + 0.14)], [X(fx - 0.03), Y(fy + 0.1)]], '#fbbf24');
+      }
+      frect(ctx, X(0.1), Y(0.08), w * 0.28, h * 0.14, '#f59e0b');
+      blob(ctx, X(0.24), Y(0.15), Math.max(1, w * 0.03), '#fff7cc');
+      hazardStrip(ctx, X(0.06), Y(0.92), w * 0.88, h * 0.035);
+      break;
+    }
+    case 'CRYSTAL_MINE': {
+      // Top-Down Kristallmine: eisige Plattform mit violetten/cyan Kristallspitzen.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      blob(ctx, X(0.5), Y(0.55), w * 0.3, '#263238');
+      blob(ctx, X(0.5), Y(0.55), w * 0.18, '#101820');
+      const crystals: Array<[number, number, string]> = [
+        [0.28, 0.3, '#a78bfa'], [0.68, 0.26, '#22d3ee'], [0.62, 0.68, '#c4b5fd'], [0.3, 0.7, '#67e8f9'],
+      ];
+      for (const [fx, fy, col] of crystals) {
+        fpoly(ctx, [[X(fx), Y(fy - 0.16)], [X(fx + 0.1), Y(fy)], [X(fx), Y(fy + 0.14)], [X(fx - 0.1), Y(fy)]], col);
+        fpoly(ctx, [[X(fx), Y(fy - 0.16)], [X(fx + 0.1), Y(fy)], [X(fx), Y(fy + 0.02)]], '#ffffff');
+      }
+      for (const [fx, fy] of [[0.08, 0.08], [0.92, 0.08], [0.08, 0.92], [0.92, 0.92]] as const) {
+        blob(ctx, X(fx), Y(fy), Math.max(1, w * 0.025), '#22d3ee');
+      }
+      break;
+    }
+    case 'SAND_PIT': {
+      // Top-Down Sandgrube: helle Terrassen, Rampe und Förderband.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      frect(ctx, X(0.08), Y(0.08), w * 0.84, h * 0.84, '#d6b06b');
+      frect(ctx, X(0.2), Y(0.2), w * 0.6, h * 0.6, '#c39a52');
+      frect(ctx, X(0.34), Y(0.34), w * 0.32, h * 0.32, '#a87f3d');
+      ctx.strokeStyle = '#7a5c2e';
+      ctx.lineWidth = Math.max(1, w * 0.03);
+      ctx.beginPath(); ctx.moveTo(X(0.1), Y(0.84)); ctx.lineTo(X(0.66), Y(0.6)); ctx.stroke();
+      ctx.lineWidth = 1;
+      frect(ctx, X(0.66), Y(0.52), w * 0.22, h * 0.18, '#8d6e63');
+      blob(ctx, X(0.77), Y(0.61), Math.max(1, w * 0.04), '#ffe082');
+      break;
+    }
+    case 'WATER_EXTRACTOR': {
+      // Top-Down Wasserförderer: blauer Tank, Pumphaus, Leitungen.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      blob(ctx, X(0.62), Y(0.42), w * 0.25, '#1565c0');
+      blob(ctx, X(0.62), Y(0.42), w * 0.17, '#42a5f5');
+      fring(ctx, X(0.62), Y(0.42), w * 0.25, '#0d47a1', Math.max(1, w * 0.02));
+      ctx.save(); ctx.globalAlpha = 0.55;
+      frect(ctx, X(0.54), Y(0.32), w * 0.07, h * 0.05, '#bbdefb'); ctx.restore();
+      frect(ctx, X(0.1), Y(0.12), w * 0.34, h * 0.34, '#37474f');
+      blob(ctx, X(0.27), Y(0.29), w * 0.08, '#90a4ae');
+      blob(ctx, X(0.27), Y(0.29), Math.max(1, w * 0.03), '#22d3ee');
+      ctx.strokeStyle = '#42a5f5';
+      ctx.lineWidth = Math.max(1, w * 0.045);
+      ctx.beginPath(); ctx.moveTo(X(0.44), Y(0.29)); ctx.lineTo(X(0.62), Y(0.42)); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(X(0.62), Y(0.67)); ctx.lineTo(X(0.2), Y(0.84)); ctx.lineTo(X(0.86), Y(0.84)); ctx.stroke();
+      ctx.lineWidth = 1;
+      break;
+    }
+    case 'GAS_EXTRACTOR': {
+      // Top-Down Gasförderer: zwei teal Kugeltanks + Leitung, Warnstreifen.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      for (const [fx, fy, r] of [[0.34, 0.42, 0.2], [0.69, 0.6, 0.17]] as const) {
+        blob(ctx, X(fx), Y(fy), w * r, '#00695c');
+        blob(ctx, X(fx), Y(fy), w * (r * 0.68), '#26a69a');
+        fring(ctx, X(fx), Y(fy), w * r, '#2dd4bf', Math.max(1, w * 0.018));
+      }
+      ctx.strokeStyle = '#80cbc4';
+      ctx.lineWidth = Math.max(1, w * 0.035);
+      ctx.beginPath(); ctx.moveTo(X(0.34), Y(0.42)); ctx.lineTo(X(0.69), Y(0.6)); ctx.stroke();
+      ctx.lineWidth = 1;
+      frect(ctx, X(0.08), Y(0.76), w * 0.3, h * 0.1, '#263238');
+      hazardStrip(ctx, X(0.06), Y(0.93), w * 0.88, h * 0.035);
+      break;
+    }
+    case 'PLANTATION': {
+      // Top-Down Plantage: Ackerboden mit grünen Pflanzenreihen und Bewässerung.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      frect(ctx, X(0.08), Y(0.1), w * 0.84, h * 0.8, '#6d4c41');
+      for (let row = 0; row < 3; row++) {
+        const ry = 0.22 + row * 0.25;
+        frect(ctx, X(0.12), Y(ry + 0.14), w * 0.76, h * 0.035, '#4e8fc7');
+        for (let i = 0; i < 5; i++) {
+          blob(ctx, X(0.18 + i * 0.16), Y(ry + 0.04), Math.max(1, w * 0.045), '#4caf50');
+          blob(ctx, X(0.21 + i * 0.16), Y(ry + 0.01), Math.max(1, w * 0.025), '#81c784');
+        }
+      }
+      break;
+    }
+    case 'SMELTER': {
+      // Top-Down Schmelzhütte: Ofen mit glühender Öffnung, Schornstein, Erzhaufen.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      frect(ctx, X(0.16), Y(0.18), w * 0.5, h * 0.56, '#455a64');
+      frect(ctx, X(0.22), Y(0.26), w * 0.38, h * 0.36, '#263238');
+      blob(ctx, X(0.41), Y(0.44), w * 0.13, '#ff6f00');
+      blob(ctx, X(0.41), Y(0.44), w * 0.07, '#ffca28');
+      blob(ctx, X(0.8), Y(0.26), w * 0.1, '#607d8b');
+      blob(ctx, X(0.8), Y(0.26), w * 0.05, '#1c242c');
+      for (const [fx, fy] of [[0.74, 0.66], [0.82, 0.74], [0.66, 0.78]] as const) {
+        blob(ctx, X(fx), Y(fy), Math.max(1, w * 0.04), '#f59e0b');
+      }
+      hazardStrip(ctx, X(0.06), Y(0.92), w * 0.88, h * 0.035);
+      break;
+    }
+    case 'ALLOY_WORKS': {
+      // Top-Down Legierungswerk: zwei Trichter, zentrale Mischkammer, helle Barren.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      frect(ctx, X(0.1), Y(0.14), w * 0.26, h * 0.26, '#90a4ae');
+      frect(ctx, X(0.14), Y(0.18), w * 0.18, h * 0.18, '#546e7a');
+      frect(ctx, X(0.64), Y(0.14), w * 0.26, h * 0.26, '#ffb74d');
+      frect(ctx, X(0.68), Y(0.18), w * 0.18, h * 0.18, '#e65100');
+      blob(ctx, X(0.5), Y(0.5), w * 0.22, '#37474f');
+      blob(ctx, X(0.5), Y(0.5), w * 0.13, '#b0bec5');
+      fring(ctx, X(0.5), Y(0.5), w * 0.22, '#cfd8dc', Math.max(1, w * 0.018));
+      for (const fx of [0.22, 0.46, 0.7]) frect(ctx, X(fx), Y(0.78), w * 0.16, h * 0.1, '#eceff1');
+      break;
+    }
+    case 'PRECIOUS_REFINERY': {
+      // Top-Down Edelmetallraffinerie: goldene Rundbecken, Rohr, Barren.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      for (const [fx, fy, r] of [[0.32, 0.4, 0.2], [0.68, 0.56, 0.16]] as const) {
+        blob(ctx, X(fx), Y(fy), w * r, '#5d4037');
+        blob(ctx, X(fx), Y(fy), w * (r * 0.68), '#ffd54f');
+        fring(ctx, X(fx), Y(fy), w * r, '#f9a825', Math.max(1, w * 0.02));
+      }
+      ctx.strokeStyle = '#ffe082';
+      ctx.lineWidth = Math.max(1, w * 0.03);
+      ctx.beginPath(); ctx.moveTo(X(0.32), Y(0.4)); ctx.lineTo(X(0.68), Y(0.56)); ctx.stroke();
+      ctx.lineWidth = 1;
+      frect(ctx, X(0.12), Y(0.78), w * 0.5, h * 0.1, '#facc15');
+      frect(ctx, X(0.12), Y(0.78), w * 0.5, h * 0.03, '#fff9c4');
+      break;
+    }
+    case 'CHEMICAL_PLANT': {
+      // Top-Down Chemiewerk: drei Farbtanks mit Rohrleitungen, Laborbox.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      const tanks: Array<[number, number, string, string]> = [
+        [0.26, 0.3, '#2e7d32', '#66bb6a'], [0.7, 0.26, '#6a1b9a', '#ba68c8'], [0.46, 0.64, '#00695c', '#4db6ac'],
+      ];
+      for (const [fx, fy, outer, inner] of tanks) {
+        blob(ctx, X(fx), Y(fy), w * 0.16, outer);
+        blob(ctx, X(fx), Y(fy), w * 0.1, inner);
+        fring(ctx, X(fx), Y(fy), w * 0.16, '#cfd8dc', Math.max(1, w * 0.014));
+      }
+      ctx.strokeStyle = '#90a4ae';
+      ctx.lineWidth = Math.max(1, w * 0.03);
+      ctx.beginPath();
+      ctx.moveTo(X(0.26), Y(0.3)); ctx.lineTo(X(0.7), Y(0.26));
+      ctx.moveTo(X(0.7), Y(0.26)); ctx.lineTo(X(0.46), Y(0.64));
+      ctx.stroke();
+      ctx.lineWidth = 1;
+      frect(ctx, X(0.72), Y(0.68), w * 0.2, h * 0.18, '#37474f');
+      hazardStrip(ctx, X(0.06), Y(0.92), w * 0.88, h * 0.035);
+      break;
+    }
+    case 'ELECTRONICS_PLANT': {
+      // Top-Down Elektronikwerk: Leiterplatte mit Goldspuren und Chips.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      frect(ctx, X(0.08), Y(0.1), w * 0.84, h * 0.8, '#0f2740');
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = Math.max(1, w * 0.018);
+      ctx.beginPath();
+      for (const fy of [0.22, 0.4, 0.58, 0.76]) {
+        ctx.moveTo(X(0.12), Y(fy)); ctx.lineTo(X(0.44), Y(fy));
+        ctx.moveTo(X(0.56), Y(fy)); ctx.lineTo(X(0.88), Y(fy));
+      }
+      ctx.stroke();
+      ctx.lineWidth = 1;
+      for (const [fx, fy] of [[0.34, 0.44], [0.68, 0.62]] as const) {
+        frect(ctx, X(fx), Y(fy), w * 0.18, h * 0.16, '#263238');
+        frect(ctx, X(fx + 0.03), Y(fy + 0.03), w * 0.12, h * 0.1, '#4dd0e1');
+      }
+      for (const [fx, fy] of [[0.18, 0.26], [0.78, 0.3], [0.2, 0.68]] as const) {
+        blob(ctx, X(fx), Y(fy), Math.max(1, w * 0.025), '#facc15');
+      }
+      break;
+    }
+    case 'CONSUMER_FACTORY': {
+      // Top-Down Konsumgüterfabrik: Fließband mit bunten Packstücken.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      frect(ctx, X(0.08), Y(0.14), w * 0.84, h * 0.24, '#455a64');
+      frect(ctx, X(0.08), Y(0.62), w * 0.84, h * 0.24, '#455a64');
+      const boxes: Array<[number, number, string, string]> = [
+        [0.14, 0.18, '#ef6c00', '#ffe0b2'], [0.38, 0.18, '#1565c0', '#bbdefb'], [0.62, 0.18, '#2e7d32', '#c8e6c9'],
+        [0.14, 0.66, '#6a1b9a', '#e1bee7'], [0.38, 0.66, '#c62828', '#ffcdd2'], [0.62, 0.66, '#f9a825', '#fff9c4'],
+      ];
+      for (const [fx, fy, main, light] of boxes) {
+        frect(ctx, X(fx), Y(fy), w * 0.16, h * 0.16, main);
+        frect(ctx, X(fx + 0.02), Y(fy + 0.02), w * 0.12, h * 0.04, light);
+      }
+      frect(ctx, X(0.78), Y(0.42), w * 0.14, h * 0.16, '#90a4ae');
+      blob(ctx, X(0.85), Y(0.5), Math.max(1, w * 0.03), '#f59e0b');
+      break;
+    }
+    case 'LUXURY_WORKSHOP': {
+      // Top-Down Luxusmanufaktur: violette Werkstatt mit Goldstern und Edelstein.
+      basePad(ctx, X(0.03), Y(0.03), w * 0.94, h * 0.94);
+      frect(ctx, X(0.1), Y(0.12), w * 0.8, h * 0.76, '#4a148c');
+      fring(ctx, X(0.5), Y(0.5), w * 0.26, '#e879f9', Math.max(1, w * 0.025));
+      fpoly(ctx, [
+        [X(0.5), Y(0.26)], [X(0.57), Y(0.44)], [X(0.76), Y(0.46)],
+        [X(0.61), Y(0.57)], [X(0.66), Y(0.76)], [X(0.5), Y(0.65)],
+        [X(0.34), Y(0.76)], [X(0.39), Y(0.57)], [X(0.24), Y(0.46)], [X(0.43), Y(0.44)],
+      ], '#facc15');
+      blob(ctx, X(0.5), Y(0.51), Math.max(1, w * 0.06), '#ffffff');
+      for (const [fx, fy] of [[0.16, 0.18], [0.84, 0.18], [0.16, 0.82], [0.84, 0.82]] as const) {
+        blob(ctx, X(fx), Y(fy), Math.max(1, w * 0.025), '#e879f9');
+      }
+      break;
+    }
     case 'RES_HOUSE':
     case 'RES_APARTMENT':
     case 'RES_TOWER':

@@ -27,6 +27,10 @@ import { computeHydrology, type HydrologyParams, type HydrologyResult } from './
 import { getPlanetProfile, adjustedWorldParams, PLANET_PROFILES, type PlanetaryGenerationProfile } from './planetProfiles';
 import type { PlanetKind } from '../colony/zones';
 import { checkRejection, bandIndexForField, type WorldStats, type RejectionReason } from './rejection';
+import { worldValidation, type WorldValidation } from './validation';
+import { generateRegions, type RegionLayer } from './regions';
+import { generatePois, type WorldPoi } from './pois';
+import { applyHeightOffset, type HeightMapOption } from './mapImport';
 import { rocksByClass, type TileGeology } from './geology';
 import type { BiomeName, WorldGenParams } from './params';
 import { BIOME_NAMES } from './params';
@@ -61,6 +65,12 @@ export interface GeneratedWorld {
   otherCaves: number[];
   attempts: number;
   rejectionLog: RejectionReason[];
+  /** Welten-Validator (Phase 1); rein abgeleitet, nicht serialisiert; fehlt bei Alt-Ständen. */
+  validation?: WorldValidation;
+  /** Benannte Regionen (Phase 3); zusätzlich zu `subregions`, optional (Alt-Stände). */
+  regions?: RegionLayer;
+  /** POIs (Phase 4), rein visuell/Daten; optional (Alt-Stände). */
+  pois?: WorldPoi[];
   stats: WorldStats;
 }
 
@@ -70,15 +80,31 @@ export interface GenerateOptions {
   onStatus?: (status: WorldStatus) => void;
   /** Hydrologie-Parameter (Flussdichte, Schwelle, Erosion, Mäander …), s. hydrology.ts. */
   hydrology?: Partial<HydrologyParams>;
+  /** Harte Validierungsregel: mindestens so viele Landeplätze (Default 1). */
+  minLandingSites?: number;
+  /** Eignungs-Schwelle für Landeplätze (0..100, Default MIN_LANDING_SUITABILITY). */
+  landingThreshold?: number;
+  /** Optionale Höhenkarte (Phase 6, Variante A): additiver Offset auf die Bandformung. */
+  heightMap?: HeightMapOption;
 }
 
 export class WorldGenerationError extends Error {
   readonly reason: RejectionReason;
   readonly log: RejectionReason[];
-  constructor(reason: RejectionReason, log: RejectionReason[]) {
-    super(`Weltgenerierung nach ${log.length} Versuchen abgelehnt: ${reason}`);
+  /** Letzter Validierungsgrund, falls Versuche am Welten-Validator scheiterten. */
+  readonly validationReason?: string;
+  readonly validationLog: string[];
+  constructor(
+    reason: RejectionReason, log: RejectionReason[],
+    validationReason?: string, validationLog: string[] = [],
+    attempts = Math.max(log.length, validationLog.length),
+  ) {
+    super(`Weltgenerierung nach ${attempts} Versuchen abgelehnt: ${reason}`
+      + (validationReason ? ` (Validierung: ${validationReason})` : ''));
     this.reason = reason;
     this.log = log;
+    this.validationReason = validationReason;
+    this.validationLog = validationLog;
   }
 }
 
@@ -102,6 +128,7 @@ export function generateWorld(
     ? { ...genParams, regionCounts: { ...genParams.regionCounts, OCEAN: [0, genParams.regionCounts.OCEAN[1], genParams.regionCounts.OCEAN[2]] } }
     : genParams;
   const log: RejectionReason[] = [];
+  const validationLog: string[] = [];
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const rng = worldRng.fork(`attempt-${attempt}`);
@@ -109,6 +136,9 @@ export function generateWorld(
 
     status('Preparing elevation...');
     const fields = fieldGen.generate(genParams, rng);
+    // Phase 6 (Variante A): optionaler Höhenoffset nach der Bandformung,
+    // vor Ozeanplatzierung/Biom-Minima/Hydrologie; ohne Option identischer Pfad.
+    if (options.heightMap) applyHeightMap(fields, options.heightMap);
     status('Setting temperature...');
 
     // Preset-Punkte: Peaks (Elevation 400) und Vulkane (Volcanism 100)
@@ -161,7 +191,7 @@ export function generateWorld(
     const stats = computeStats(fields, biomes, rivers, subregions, peaks, volcanoes, caves, affinity, genParams);
     const reason = checkRejection(stats, rejParams);
     if (reason === null) {
-      return {
+      const world: GeneratedWorld = {
         params, seeds, fields, biomes,
         river: rivers.river, lake: rivers.lake, hydrology: rivers,
         geology, affinity, subregions,
@@ -169,12 +199,37 @@ export function generateWorld(
         mountainCaves: caves.mountain, otherCaves: caves.other,
         attempts: attempt, rejectionLog: [...log], stats,
       };
+      // Rein lesende Garantie nach Rejection und allen Zufallsziehungen des Versuchs.
+      const validation = worldValidation(world, {
+        threshold: options.landingThreshold,
+        minLandingSites: options.minLandingSites,
+      });
+      if (validation.ok) {
+        // Phase 3/4: Regionen und POIs nur für akzeptierte Welten, je eigener RNG-Stream.
+        const regions = generateRegions(world);
+        const accepted: GeneratedWorld = { ...world, validation, regions };
+        accepted.pois = generatePois(accepted, regions, { rng: worldRng.fork('pois') });
+        return accepted;
+      }
+      validationLog.push(validation.reason ?? 'Validierung fehlgeschlagen');
+      continue;
     }
     log.push(reason);
     status(`REJECTED: ${reason}`);
   }
 
-  throw new WorldGenerationError(log[log.length - 1] ?? 'LACK OF PEAKS', log);
+  throw new WorldGenerationError(
+    log[log.length - 1] ?? 'LACK OF PEAKS',
+    log,
+    validationLog[validationLog.length - 1],
+    validationLog,
+    maxAttempts,
+  );
+}
+
+/** Wendet den optionalen Höhenkarten-Offset an (Klemmung 1..400 in mapImport). */
+function applyHeightMap(fields: FieldMaps, heightMap: HeightMapOption): void {
+  applyHeightOffset(fields.elevation, heightMap.data, heightMap.strength);
 }
 
 /**

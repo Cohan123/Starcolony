@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import type { LocalMap, LocalTile } from '../src/local/localMap';
 import { newColony, placeRoad, placeBuilding, tickColony, type ColonyState } from '../src/colony/simulation';
-import { gateAnchors, refreshPlanetNetwork, planetRoutes, applyPlanetTrade } from '../src/planet/planetNetwork';
+import { gateAnchors, refreshPlanetNetwork, planetRoutes, runTradeDay } from '../src/planet/planetNetwork';
 
 function syntheticMap(parentX = 0, parentY = 0): LocalMap {
   const tiles: LocalTile[] = [];
@@ -69,20 +69,31 @@ describe('Planetennetz: Tor-Anschlüsse & Routen', () => {
     expect(planetRoutes(solo, 129, 129)).toHaveLength(0);
   });
 
-  it('Versorgungshandel: Erz/Güter fließen zwischen Tor-Kolonien, isolierte nicht', () => {
-    const rich = newColony(); rich.ore = 90; rich.goods = 80;
-    rich.planetNetwork = { connectedColonies: 1, seed: 1 };
-    const poor = newColony(); poor.ore = 2; poor.goods = 8;
-    poor.planetNetwork = { connectedColonies: 1, seed: 2 };
-    const flows = applyPlanetTrade([rich, poor], 1).flows;
-    expect(flows.length).toBeGreaterThan(0);
-    expect(rich.ore).toBeLessThan(90);
+  it('Versorgungshandel: Sendungen starten zwischen Tor-Kolonien, isolierte nicht', () => {
+    const localRich = syntheticMap(10, 10);
+    const localPoor = syntheticMap(20, 10);
+    const rich = newColony(); rich.goods = 80;
+    const poor = newColony();
+    roadToEdge(rich, localRich, 'right');
+    roadToEdge(poor, localPoor, 'left');
+    rich.ore = 90; poor.ore = 2; poor.goods = 8;
+    const nodes = [{ local: localRich, colony: rich }, { local: localPoor, colony: poor }];
+    let res = runTradeDay(nodes, []);
+    expect(res.dispatches.length).toBeGreaterThan(0);
+    expect(rich.ore).toBeLessThan(90); // Abgang sofort
+    expect(poor.ore).toBe(2); // erst unterwegs, Ankunft nach Laufzeit
+    let shipments = res.shipments;
+    for (let day = 0; day < 10; day++) {
+      res = runTradeDay(nodes, shipments);
+      shipments = res.shipments;
+    }
     expect(poor.ore).toBeGreaterThan(2);
     expect(poor.goods).toBeGreaterThan(8);
-    // Isoliert (kein Netz): keine Ströme, Bestände unverändert.
+    // Isoliert (ohne Tor): keine Sendungen, Bestände unverändert.
     const a = newColony(); a.ore = 90; a.goods = 80;
     const b = newColony(); b.ore = 2; b.goods = 8;
-    expect(applyPlanetTrade([a, b], 1).flows).toHaveLength(0);
+    const empty = runTradeDay([{ local: syntheticMap(), colony: a }, { local: syntheticMap(5, 5), colony: b }], []);
+    expect(empty.dispatches).toHaveLength(0);
     expect(a.ore).toBe(90);
     expect(b.ore).toBe(2);
   });

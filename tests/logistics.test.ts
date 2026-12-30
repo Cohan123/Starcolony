@@ -5,11 +5,13 @@ import {
   BUILDING_DEFS, addManualRoute, removeManualRoute, manualRoutes, footprintCells, finishConstruction,
   type ColonyState,
 } from '../src/colony/simulation';
-import { applyPlanetTrade } from '../src/planet/planetNetwork';
+import { runTradeDay, type TradeColony } from '../src/planet/planetNetwork';
 import { localTrips, vehiclePose, shuttlePose, hasRoadPath, vehicleVisibleOnLevel } from '../src/ui/vehicles';
 import type { PlanetRoute } from '../src/planet/planetNetwork';
 
-function syntheticMap(overrides: (t: LocalTile) => Partial<LocalTile> = () => ({})): LocalMap {
+function syntheticMap(
+  overrides: (t: LocalTile) => Partial<LocalTile> = () => ({}), parentX = 0, parentY = 0,
+): LocalMap {
   const tiles: LocalTile[] = [];
   for (let y = 0; y < 14; y++) for (let x = 0; x < 14; x++) {
     const base: LocalTile = {
@@ -20,8 +22,8 @@ function syntheticMap(overrides: (t: LocalTile) => Partial<LocalTile> = () => ({
     tiles.push({ ...base, ...overrides(base) });
   }
   return {
-    width: 14, height: 14, parentTileIndex: 0, parentTileX: 0, parentTileY: 0,
-    parentBiome: 'GRASSLAND', tiles,
+    width: 14, height: 14, parentTileIndex: parentY * 129 + parentX,
+    parentTileX: parentX, parentTileY: parentY, parentBiome: 'GRASSLAND', tiles,
   };
 }
 
@@ -32,20 +34,23 @@ function roadRow(c: ColonyState, local: LocalMap, y: number, x0: number, x1: num
   }
 }
 
-function twoColonies(withHub: boolean): { a: ColonyState; b: ColonyState; local: LocalMap } {
+function twoColonies(withHub: boolean): { a: ColonyState; b: ColonyState; local: LocalMap; localB: LocalMap; nodes: TradeColony[] } {
   const local = syntheticMap((t) => (t.x === 8 && t.y === 0 ? { oreRichness: 60 } : {}));
+  const localB = syntheticMap(() => ({}), 3, 0);
   const a = newColony();
   const b = newColony();
   if (withHub) {
     expect(placeBuilding(a, local, 'LOGISTICS_HUB', 0, 6).ok).toBe(true);
-    expect(placeBuilding(b, local, 'LOGISTICS_HUB', 0, 6).ok).toBe(true);
+    expect(placeBuilding(b, localB, 'LOGISTICS_HUB', 0, 6).ok).toBe(true);
     finishConstruction(a); finishConstruction(b); // Hub muss fertig/besetzt sein für ×2-Kapazität
   }
+  // Tor-Anschluss am Kartenrand für den Versand.
+  a.roads = [{ x: 0, y: 6 }];
+  b.roads = [{ x: 0, y: 6 }];
   a.ore = 90; a.goods = 80;
   b.ore = 2; b.goods = 8;
-  a.planetNetwork = { connectedColonies: 1, seed: 1 };
-  b.planetNetwork = { connectedColonies: 1, seed: 2 };
-  return { a, b, local };
+  const nodes: TradeColony[] = [{ local, colony: a }, { local: localB, colony: b }];
+  return { a, b, local, localB, nodes };
 }
 
 describe('Logistikzentrum & Routing', () => {
@@ -58,30 +63,31 @@ describe('Logistikzentrum & Routing', () => {
     expect(hasLogisticsHub(c)).toBe(true);
   });
 
-  it('Ohne Hub: Basis-Kapazität (≤4 Erz/Route); mit Hub verdoppelt (≤8)', () => {
-    const { a, b } = twoColonies(false);
-    const f1 = applyPlanetTrade([a, b], 1).flows;
-    const ore1 = f1.reduce((s, f) => s + f.ore, 0);
+  it('Ohne Hub: Basis-Kapazität (≤4 Erz/Tag); mit Hub verdoppelt (≤8)', () => {
+    const { nodes } = twoColonies(false);
+    const f1 = runTradeDay(nodes, []).dispatches.filter((d) => d.resource === 'ore');
+    const ore1 = f1.reduce((s, f) => s + f.amount, 0);
     expect(ore1).toBeLessThanOrEqual(4);
     expect(ore1).toBeGreaterThan(0);
-    const { a: a2, b: b2 } = twoColonies(true);
-    const f2 = applyPlanetTrade([a2, b2], 1).flows;
-    const ore2 = f2.reduce((s, f) => s + f.ore, 0);
+    const { nodes: nodes2 } = twoColonies(true);
+    const f2 = runTradeDay(nodes2, []).dispatches.filter((d) => d.resource === 'ore');
+    const ore2 = f2.reduce((s, f) => s + f.amount, 0);
     expect(ore2).toBeGreaterThan(ore1);
     expect(ore2).toBeLessThanOrEqual(8);
   });
 
   it('Export aus = kein Versand dieser Ressource; Import aus = kein Empfang', () => {
-    const { a, b } = twoColonies(true);
+    const { a, nodes } = twoColonies(true);
     routingOf(a).exportOre = false;
     routingOf(a).exportGoods = false;
-    const f = applyPlanetTrade([a, b], 1).flows;
-    expect(f.filter((x) => x.fromColony === 0)).toHaveLength(0);
-    const { a: a2, b: b2 } = twoColonies(true);
+    const f = runTradeDay(nodes, []).dispatches;
+    expect(f.filter((x) => x.fromTile === nodes[0].local.parentTileIndex)).toHaveLength(0);
+    const { a: a2, nodes: nodes2 } = twoColonies(true);
+    const b2 = nodes2[1].colony;
     routingOf(b2).importOre = false;
     routingOf(b2).importGoods = false;
-    const f2 = applyPlanetTrade([a2, b2], 1).flows;
-    expect(f2.filter((x) => x.toColony === 1)).toHaveLength(0);
+    const f2 = runTradeDay(nodes2, []).dispatches;
+    expect(f2.filter((x) => x.toTile === nodes2[1].local.parentTileIndex)).toHaveLength(0);
     expect(a2.ore).toBe(90); // nichts versandt (Empfänger blockiert)
   });
 

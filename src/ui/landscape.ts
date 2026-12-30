@@ -57,7 +57,11 @@ export function decorForCell(tile: LocalTile, rand: number, hasWaterNeighbor: bo
 
   switch (tile.biome) {
     case 'FOREST': {
-      const trees = clamp01(0.3 + rain * 0.55);
+      // Phase 7: lokale Waldbedeckung steuert die Baumdichte, falls vorhanden;
+      // synthetische Karten ohne Ökologiefeld behalten die Regen-Regel.
+      const trees = tile.forestDensity !== undefined
+        ? clamp01(0.2 + (tile.forestDensity / 100) * 0.7)
+        : clamp01(0.3 + rain * 0.55);
       if (rand < trees) return cold ? 'pine' : 'oak';
       if (rand < trees + 0.15) return 'bush';
       if (rand < trees + 0.3) return 'tuft';
@@ -71,7 +75,9 @@ export function decorForCell(tile: LocalTile, rand: number, hasWaterNeighbor: bo
       return null;
     }
     case 'GRASSLAND': {
-      if (tile.rainfall > 58 && rand < 0.16) return 'oak';
+      if (tile.forestDensity !== undefined) {
+        if (rand < clamp01((tile.forestDensity / 100) * 0.35)) return 'oak';
+      } else if (tile.rainfall > 58 && rand < 0.16) return 'oak';
       if (rand < 0.3) return 'bush';
       if (rand < 0.62) return 'tuft';
       return null;
@@ -83,7 +89,9 @@ export function decorForCell(tile: LocalTile, rand: number, hasWaterNeighbor: bo
       return null;
     }
     case 'HILLS': {
-      if (tile.rainfall > 50 && rand < 0.14) return cold ? 'pine' : 'oak';
+      if (tile.forestDensity !== undefined) {
+        if (rand < clamp01((tile.forestDensity / 100) * 0.4)) return cold ? 'pine' : 'oak';
+      } else if (tile.rainfall > 50 && rand < 0.14) return cold ? 'pine' : 'oak';
       if (rand < 0.14 + clamp01((tile.elevation - 220) / 400)) return 'rock';
       if (rand < 0.34) return 'bush';
       if (rand < 0.52) return 'tuft';
