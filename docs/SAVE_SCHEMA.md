@@ -36,8 +36,10 @@ deterministisch nachberechnet:
 - `orbitalStructures` / `nextOrbitalId`: orbitale Infrastruktur pro Planet.
 - `world.regions` / `world.pois`: benannte Regionen und POIs (fehlen →
   deterministisch aus dem Welt-Seed nachberechnet).
-- `simTime`: globale Simulationszeit (ab Phase 1; fehlt → aus dem höchsten
-  Kolonien-Tick abgeleitet, damit alte Spielstände nicht neu starten).
+- `simTime`: globale Simulationszeit als `{ days: number }` (kontinuierliche
+  simulierte Standardtage seit Spielbeginn, seit Phase 1; fehlt oder
+  ungültig → aus dem höchsten Kolonien-Tick abgeleitet, damit alte
+  Spielstände nicht neu starten). Neue Spiele starten bei `{ days: 0 }`.
 - Kolonieinterne optionale Felder (u. a. `stock`, `routing`, `zones`,
   `rails`, `research`, `emergencyRationing`, lokale Ökologiefelder) werden in
   `deserializeGame`/`ensureLocalEcology` migriert oder mit Defaults ergänzt.
@@ -53,8 +55,9 @@ deterministisch nachberechnet:
    deterministisch aus den lokalen Feldern nachberechnet (`ensureLocalEcology`).
 4. **Regionen/POIs (Phase 3/4 Weltgen):** Fehlende Schichten werden aus dem
    Seed bzw. der deserialisierten Welt nachberechnet.
-5. **Globale Zeit (Phase 1):** Fehlendes `simTime` wird aus dem größten
-   `colony.tick` abgeleitet.
+5. **Globale Zeit (Phase 1):** Fehlendes/ungültiges `simTime` wird beim Laden
+   über `normalizeSimulationTime` aus dem größten `colony.tick` abgeleitet
+   (Fallback, bereits gespielte Tage werden nicht erneut durchgetickt).
 
 ## Regeln für neue Felder
 

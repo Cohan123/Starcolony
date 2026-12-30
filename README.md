@@ -37,6 +37,8 @@ src/worldgen/  params.ts (DF-Schema + exakte Presets), fields.ts (Feldkern,
 src/local/     localMap.ts — Tile-Expansion der Embark-Karte (konsistent),
                ecology.ts — lokale, rein visuelle Ökologieschicht
 src/colony/    simulation.ts — Gebäude, Energie, Produktion, Ticks
+src/time/      simulationClock.ts — globale Simulationsuhr, Tag/Nacht,
+               Jahreszeiten (Rotation/Kepler/Achsneigung), Tagesgrenzen
 src/save/      savegame.ts — vollständiger Spielstand (JSON)
 src/ui/        systemView.ts, worldView.ts, colonyView.ts (Canvas),
                tileset.ts (CrunchyTile-Blob-Autotiling über Layer-Stapel),
@@ -51,6 +53,28 @@ tests/         rng, params, biomes, worldgen, hydrology, system,
 public/tilesets/  Oberflächen-Sheets (CC0) + manifest.json
 tools/         generate-tilesets.mjs — Sheets aus CrunchyTile-Presets erzeugen
 ```
+
+## Globale Simulation & Zeit (Phase 1)
+
+Eine zentrale, deterministische **Simulationsuhr** (`GameState.simTime.days`,
+`src/time/simulationClock.ts`) läuft unabhängig von der aktiven Ansicht in
+festen 50-ms-Schritten: Pause / ×1 / ×2 / ×3 entsprechen 0 / 1 / 2 / 3
+simulierten Tagen pro Sekunde. Jede überschrittene Tagesgrenze löst den
+Tages-Scheduler für **alle** Kolonien aus (Transporte → Kolonie-Tick → Zonen
+→ Orbit-Nachschub); „Nächster Tag“ springt auf dieselbe Grenze und nutzt
+denselben Pfad. Die globale Zeit wird im Spielstand gespeichert; Alt-Spielstände
+ohne `simTime` starten beim höchsten Kolonien-Tick (Migrationsregeln:
+[`docs/SAVE_SCHEMA.md`](docs/SAVE_SCHEMA.md)).
+
+Alle Ansichten lesen nur noch diese Uhr: Sonnensystem (Kepler-Bahnen, Achse,
+Rotation, Monde) und Orbit (Rotation, Wolken, Monde) leiten ihre Bewegung aus
+`simDays` ab, Weltkarte/Bauplatz nutzen sie für Fahrzeuge und Shuttles. Aus
+Planetenrotation (deterministisch je Seed/Planet), Umlaufbahn (Kepler
+`T = a^1,5 Jahre`) und Achsneigung werden **Tag/Nacht** (lokale Sonnenzeit,
+Tageslicht) und **Jahreszeiten** (Frühling/Sommer/Herbst/Winter, Jahr,
+Einstrahlungsfaktor) berechnet und in der Topbar, im Kolonie-Panel/der
+Verwaltung, in den Orbit-/Welt-Panels sowie als dezente Tag/Nacht- und
+Klima-Tönung der Bauplatzkarte sichtbar gemacht.
 
 ## Oberflächen-Tilesets (CrunchyTile, CC0)
 

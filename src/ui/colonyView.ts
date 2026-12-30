@@ -32,6 +32,10 @@ export interface ColonyViewState {
   foundingRequired?: BuildingType | null;
   /** Aktuelle Bau-Rotation in Vierteldrehungen (R-Taste) für das Geisterbild. */
   pendingRotation?: number;
+  /** Tageslicht 0..1 aus der globalen Uhr (sichtbare Tag/Nacht-Tönung). */
+  daylight?: number;
+  /** Jahreszeitlicher Einstrahlungsfaktor (0,78..1,22) für dezente Klima-Tönung. */
+  seasonalFactor?: number;
 }
 
 /**
@@ -301,6 +305,26 @@ export class ColonyView {
         const by = this.offY + b.y * this.cell;
         const bs = Math.min(22, Math.max(10, this.cell * 1.15));
         drawWarningBadge(ctx, bx - bs - 2, by + 2, bs);
+      }
+    }
+
+    // Tag/Nacht & Jahreszeit sichtbar machen (Tönung über der Szene, unter
+    // Auswahlrahmen/Beschriftung; rein lesend aus globaler Zeit).
+    if (state.daylight !== undefined || state.seasonalFactor !== undefined) {
+      const Wc = ctx.canvas.width, Hc = ctx.canvas.height;
+      if (state.seasonalFactor !== undefined) {
+        const f = Math.max(0.7, Math.min(1.3, state.seasonalFactor));
+        const warm = f > 1;
+        const strength = Math.min(0.12, Math.abs(f - 1) * 0.5);
+        ctx.fillStyle = warm ? `rgba(255,170,70,${strength.toFixed(3)})` : `rgba(120,175,255,${strength.toFixed(3)})`;
+        ctx.fillRect(0, 0, Wc, Hc);
+      }
+      if (state.daylight !== undefined) {
+        const night = 1 - Math.max(0, Math.min(1, state.daylight));
+        if (night > 0.02) {
+          ctx.fillStyle = `rgba(8,14,40,${Math.min(0.55, night * 0.5).toFixed(3)})`;
+          ctx.fillRect(0, 0, Wc, Hc);
+        }
       }
     }
 

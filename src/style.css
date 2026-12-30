@@ -44,6 +44,9 @@ button.primary { background: #7a4a12; border-color: var(--accent); font-weight: 
 
 #resources { display: flex; gap: 14px; color: var(--muted); }
 #resources b { color: var(--text); }
+#sim-clock { display: flex; gap: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+#sim-clock b { color: var(--text); }
+#sim-clock #res-daytime, #sim-clock #res-season { color: var(--accent); }
 #resources .delta { font-size: 0.85em; font-weight: 600; margin-left: 2px; }
 #resources .delta.pos { color: #7ee081; }
 #resources .delta.neg { color: #ff8a7a; }

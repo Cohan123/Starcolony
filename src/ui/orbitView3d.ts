@@ -56,6 +56,12 @@ export interface OrbitView3DParams {
   selectedId: number | null;
   selectedColonyIndex?: number | null;
   colonies: ColonyLightSource[];
+  /** Globale Simulationszeit in Tagen (steuert Rotation, Wolken, Monde). */
+  simDays?: number;
+  /** Rotationswinkel des Planeten (0..2π) aus der globalen Uhr. */
+  rotationAngle?: number;
+  /** Achsneigung in Radiant (aus dem Zeitmodell). */
+  axialTiltRad?: number;
 }
 
 /** Anzahl Stadtlichter je Kolonie aus der Bevölkerung (mehr Kolonisten = mehr Lichtpunkte). */
@@ -310,7 +316,7 @@ export class OrbitView3D {
   private planetGroup = new THREE.Group();
   private spinGroup = new THREE.Group();
   private moonGroup = new THREE.Group();
-  private moonPivots: Array<{ pivot: THREE.Group; speed: number }> = [];
+  private moonPivots: Array<{ pivot: THREE.Group; speed: number; basePhase: number }> = [];
   private structureGroup = new THREE.Group();
   private lightsPoints: THREE.Points | null = null;
   private cloudMesh: THREE.Mesh | null = null;
@@ -508,7 +514,8 @@ export class OrbitView3D {
     moons.forEach((m, i) => {
       const pivot = new THREE.Group();
       pivot.rotation.x = 0.06 + i * 0.09; // leicht gegeneinander geneigte Bahnebenen
-      pivot.rotation.y = i * 2.1; // Startphase je Mond versetzt
+      const basePhase = i * 2.1;
+      pivot.rotation.y = basePhase; // Startphase je Mond versetzt
       const tex = makePlanetTextures('ROCKY', (p.seed ^ Math.imul(i + 1, 0x85ebca6b)) >>> 0);
       const moon = new THREE.Mesh(
         new THREE.SphereGeometry(moonSceneScale(m.radiusKm, planetR), 20, 14),
@@ -529,7 +536,7 @@ export class OrbitView3D {
       );
       pivot.add(ring);
       this.moonGroup.add(pivot);
-      this.moonPivots.push({ pivot, speed: moonOrbitSpeed(m.orbitKm) });
+      this.moonPivots.push({ pivot, speed: moonOrbitSpeed(m.orbitKm), basePhase });
     });
   }
 
@@ -666,10 +673,26 @@ export class OrbitView3D {
       this.selectedId = p.selectedId;
       this.rebuildStructures(p);
     }
-    // Eigene Achse: Spin-Gruppe dreht unter der festen Achsneigung (planetGroup.z).
-    this.spinGroup.rotation.y += dtSec * 0.04;
-    if (this.cloudMesh) this.cloudMesh.rotation.y += dtSec * 0.015;
-    for (const mp of this.moonPivots) mp.pivot.rotation.y += dtSec * mp.speed;
+    // Eigene Achse: Spin-Gruppe dreht unter der Achsneigung (planetGroup.z).
+    // Phase 1: Rotation, Wolken und Monde kommen absolut aus der globalen
+    // Simulationszeit (deterministisch, pausiert mit der Uhr). Fehlt die
+    // globale Zeit (Altaufruf), läuft die frühere dt-basierte Ersatzuhr.
+    if (typeof p.axialTiltRad === 'number' && Number.isFinite(p.axialTiltRad)) {
+      this.planetGroup.rotation.z = p.axialTiltRad;
+    }
+    const hasGlobalTime = typeof p.simDays === 'number' && Number.isFinite(p.simDays);
+    if (hasGlobalTime) {
+      const simDays = p.simDays as number;
+      this.spinGroup.rotation.y = typeof p.rotationAngle === 'number' && Number.isFinite(p.rotationAngle)
+        ? p.rotationAngle
+        : simDays * 0.04;
+      if (this.cloudMesh) this.cloudMesh.rotation.y = simDays * 0.015;
+      for (const mp of this.moonPivots) mp.pivot.rotation.y = mp.basePhase + simDays * mp.speed * 0.1;
+    } else {
+      this.spinGroup.rotation.y += dtSec * 0.04;
+      if (this.cloudMesh) this.cloudMesh.rotation.y += dtSec * 0.015;
+      for (const mp of this.moonPivots) mp.pivot.rotation.y += dtSec * mp.speed;
+    }
     this.controls.update();
     // Erst NACH dem Clamping prüfen (sonst ist die Distanz noch vom Vor-Frame).
     this.checkZoomOut();

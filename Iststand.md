@@ -3,12 +3,14 @@ tags:
   - projekt
   - iststand
 status: aktiv
-aktualisiert: 2026-12-29
+aktualisiert: 2026-12-30
 ---
 
 # StarColony – Iststand
 
 > Verknüpft aus [[Projekte/StarColony]]. Vollständige Werte-Tabellen: `RESSOURCEN.md` im Repo-Hauptverzeichnis. Diese Notiz liegt zusätzlich als `Iststand.md` im Repo-Hauptverzeichnis (`~/Dokumente/Programmierprojekte/StarColonie/Iststand.md`).
+>
+> **Nachtrag 2026-12-30 (Phase 0 + Phase 1):** Phase 0 abgeschlossen: Ausgangsstand `051ea58` auf GitHub gepusht, Referenz-Tag `phase0-baseline-2026-12-30`, Systemgrenzen in `docs/ARCHITECTURE.md`, Save-Schema/Migrationsregeln in `docs/SAVE_SCHEMA.md`, Langzeit-/Determinismustests (`tests/longrun-determinism.test.ts`). Phase 1 umgesetzt: globale Simulationsuhr (`src/time/simulationClock.ts`, `GameState.simTime = { days }`, 50-ms-Takt, ×1/×2/×3 = 1/2/3 Tage/s, Pause), Tages-Scheduler für alle Kolonien unabhängig von der Ansicht, `SystemView3D`/`OrbitView3D` und Fahrzeug-/Shuttle-Anzeige lesen die globale Zeit, Tag/Nacht aus Planetrotation, Jahreszeiten aus Kepler-Umlauf + Achsneigung mit Anzeige in Topbar/Panels und Karten-Tönung, Alt-Save-Migration `simTime` aus höchstem `colony.tick`. Stand: 46 Testdateien / 342/342 Tests, Typecheck/Build grün, Referenz-Hashes unverändert, gepusht. Details: `docs/ARCHITECTURE.md`, `docs/SAVE_SCHEMA.md`, Joplin `Umsetzungsplan`.
 >
 > **Nachtrag 2026-12-29:** Die Abschnitte unten beschreiben den Stand 2026-12-22 und sind in Teilen überholt. Aktuell: Schritt 1 (13 Produktionsstätten in `production.ts`), Schritt 2 (Transporte mit Laufzeit: `Shipment`/`planShipments`/`runTradeDay`/`previewTradeDay` statt `applyPlanetTrade`, `GameState.shipments`, Routing-Sperrlisten) und die Weltgen-Roadmap-Phasen 0–4, 6, 7 sind umgesetzt (Phase 5 Bodenrouten geparkt, Shuttle-Direktrouten bleiben Standard): Phase 0/1 Welt-Validator + Landeplatz-Garantie (`landing.ts`, `validation.ts`, Referenz-Hashes), Phase 2 verfeinerte Landeignung (`landingSuitabilityBreakdown`, Gewichte/Idealtemperaturen je Planetentyp, Schwelle 20), Phase 3 benannte Regionen (`regions.ts`, `namePools.ts`, `world.regions?`, Save/Load, UI-Overlay), Phase 4 POIs (`pois.ts`/`poiDefs.ts`, rein visuell, `world.pois?`), Phase 6 Höhenkarten-Import Variante A (`mapImport.ts`, optionaler Offset nach Bandformung, Rejection bleibt), Phase 7 lokale Ökologie (`local/ecology.ts`, optionale `fertility`/`moisture`/`forestDensity`, Alt-Save-Fallback, rein visuell). Stand: 44 Testdateien / 328/328 Tests, Typecheck/Build grün, Referenz-Hashes unverändert, alles uncommittet. Details: `docs/worldgen-extensions.md` und Joplin `Weltengenerierung_to_do`.
 
@@ -48,7 +50,7 @@ Es gibt **ein** Wirtschaftssystem für alles: Gebäude — ob manuell platziert 
 9. **Zonenentwicklung** (`developZones`): automatische Bebauung/Auf-/Abstieg nach Nachfrage & Versorgung.
 10. **Orbit-Nachschub:** Jede Orbitalstation liefert +1 Gut an die Hauptstadt.
 
-Geschwindigkeit (Pause/×1/×2/×3 in der Kopfleiste) steuert nur die Tick-Taktung (1000/500/250 ms) und Fahrzeug-Anzeige; der Simulationszustand wird beim Umschalten **nicht** zurückgesetzt. Fahrzeuge/Shuttles sind reine Anzeige (Funktion der Zeit), verkehren exakt entlang der Produktionskette: Mine→Industrie/Lager, Industrie→Lager, Nahrung→Gewerbe/Lager, Lager→Logistikzentrum/Gewerbe/Wohnhäuser (manuelle Routen zusätzlich frei legbar).
+Geschwindigkeit (Pause/×1/×2/×3 in der Kopfleiste) steuert die globale Simulationsuhr in festen 50-ms-Schritten (0/1/2/3 Tage pro Sekunde, Phase 1) und damit Tages-Scheduler, Ansichten und Fahrzeug-/Shuttle-Anzeige; der Simulationszustand wird beim Umschalten **nicht** zurückgesetzt. Fahrzeuge/Shuttles sind reine Anzeige (Funktion der Zeit), verkehren exakt entlang der Produktionskette: Mine→Industrie/Lager, Industrie→Lager, Nahrung→Gewerbe/Lager, Lager→Logistikzentrum/Gewerbe/Wohnhäuser (manuelle Routen zusätzlich frei legbar).
 
 ## 3. Nahrung, Wachstum, Notrationierung, Zufriedenheit
 
@@ -117,7 +119,7 @@ Drei Zonentypen (Wohnen/Gewerbe/Industrie), je vier Stufen (Provisorisch → Eta
 ## 8. Weltgenerierung & Spielstand
 
 - **Welt:** DF-Parameter-Schema (Presets Pocket 17×17 / Medium 129×129 verbatim aus DF-Exporten), Felder über `ProvisionalMeshFieldGenerator` (dokumentierter Ersatz, REA-Lücke, s. `docs/REA_GAPS.md`), Peaks/Vulkane, Ozean-Platzierung, Rejection-Schleife (24 DF-Gründe). Hydrologie: Priority-Flood + D8 + Flow Accumulation (Flüsse enden in Meer/See/Rand, Seen mit genau einem Abfluss, 4 Strahler-Ordnungen, Breite/Tiefe aus Akkumulation; Feld `filledElevation` für Debug-Overlay).
-- **Speichern:** JSON (localStorage + Datei-Download), Version 1; Welt (Felder/Biome/Geologie/Flüsse/Seen), Kolonien (Zustand inkl. Zonen, Forschung, Zufriedenheit, Rationierung, Namen), Orbit-Strukturen je Planet. Neue optionale Felder migrieren Altstände per Defaults (z. B. Zufriedenheit 80, Routing-Food-Flags an, Bau-Feld fehlend = fertig).
+- **Speichern:** JSON (localStorage + Datei-Download), Version 1; Welt (Felder/Biome/Geologie/Flüsse/Seen), Kolonien (Zustand inkl. Zonen, Forschung, Zufriedenheit, Rationierung, Namen), Orbit-Strukturen je Planet, globale Simulationszeit `simTime { days }` (Alt-Save-Fallback = höchster Kolonien-Tick). Neue optionale Felder migrieren Altstände per Defaults (z. B. Zufriedenheit 80, Routing-Food-Flags an, Bau-Feld fehlend = fertig). Verbindliche Regeln: `docs/SAVE_SCHEMA.md`.
 
 ## 9. Bekannte Einschränkungen & offene Punkte
 

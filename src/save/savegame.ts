@@ -19,6 +19,7 @@ import {
   type SerializedRegionLayer,
 } from '../worldgen/regions';
 import { generatePois, type WorldPoi } from '../worldgen/pois';
+import { newSimulationTime, normalizeSimulationTime, type SimulationTime } from '../time/simulationClock';
 
 export interface SerializedWorld {
   params: WorldGenParams;
@@ -61,6 +62,8 @@ export interface GameState {
   systemSeed: string;
   system: StarSystem;
   selectedPlanetId: number | null;
+  /** Globale Simulationszeit (Phase 1); fehlt in Altständen → Migration aus Kolonien. */
+  simTime?: SimulationTime;
   world: SerializedWorld | null;
   /** Alle gegründeten Kolonien dieser Welt (persistent, mehrere möglich). */
   colonies: ColonyRecord[];
@@ -92,6 +95,7 @@ export function newGame(systemSeed: string): GameState {
     systemSeed,
     system: generateStarSystem(systemSeed),
     selectedPlanetId: null,
+    simTime: newSimulationTime(0),
     world: null,
     colonies: [],
     shipments: [],
@@ -250,6 +254,10 @@ export function deserializeGame(json: string): GameState {
   }
   // Alt-Stände ohne Ökologie-Felder: lokal deterministisch nachberechnen.
   for (const c of parsed.colonies) ensureLocalEcology(c.local);
+  // Phase 1: Altstände ohne globale Uhr starten beim höchsten Kolonien-Tick
+  // (bereits gespielte Tage werden nicht erneut durchgetickt).
+  const maxColonyTick = parsed.colonies.reduce((m, c) => Math.max(m, c.colony?.tick ?? 0), 0);
+  parsed.simTime = normalizeSimulationTime(parsed.simTime, maxColonyTick);
   syncLegacyFields(parsed);
   return parsed;
 }

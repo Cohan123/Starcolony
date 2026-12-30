@@ -24,6 +24,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { Planet, StarSystem } from '../system/starSystem';
 import { classifyPlanetKind, PLANET_ZONE_MODIFIERS } from '../colony/zones';
 import { makePlanetTextures, moonOrbitSpeed, moonSceneRadius, moonSceneScale } from './orbitView3d';
+import { planetAxialTiltRad } from '../time/simulationClock';
 
 /** Sonnenradius in Szeneneinheiten. */
 export const SUN_RADIUS = 6;
@@ -197,6 +198,8 @@ export interface SystemView3DParams {
   showOrbits?: boolean;
   /** Planeten vergrößert darstellen (sonst kompakter, näher an echten Verhältnissen). */
   enlargedPlanets?: boolean;
+  /** Globale Simulationszeit in Tagen (fehlt → interne Uhr für Altaufrufe). */
+  simDays?: number;
 }
 
 export type SystemPickResult = { planetId: number } | null;
@@ -234,7 +237,7 @@ interface PlanetEntry {
   /** Darstellungsradius beim Aufbau (Basis für die „vergrößert“-Skalierung). */
   baseRadius: number;
   clouds: THREE.Mesh | null;
-  moons: Array<{ pivot: THREE.Group; speed: number }>;
+  moons: Array<{ pivot: THREE.Group; speed: number; basePhase: number }>;
   ring: THREE.Mesh | null;
   /** HTML-Label über dem Canvas (schärfer/lesbarer als 3D-Sprites). */
   labelEl: HTMLDivElement | null;
@@ -561,10 +564,9 @@ export class SystemView3D {
     this.clearLabels();
     this.entries.clear();
     this.hoverId = null;
-    this.simDays = 0;
+    this.simDays = typeof p.simDays === 'number' && Number.isFinite(p.simDays) ? p.simDays : 0;
     const sys = p.system;
     const maxOrbit = Math.max(...sys.planets.map((pl) => pl.orbitAU), 1);
-    const rng = mulberry32((p.seed ^ 0x51ab) >>> 0 || 1);
 
     // Zentralstern: glühende Kugel (kein Strahlen-/Glow-Sprite).
     const sc = starColor(sys.star.spectralClass);
@@ -608,7 +610,7 @@ export class SystemView3D {
       pivot.add(carrier);
       const spin = new THREE.Group();
       spin.name = `spin-${planet.id}`;
-      spin.rotation.z = 0.12 + rng() * 0.3; // Achsneigung
+      spin.rotation.z = planetAxialTiltRad(p.seed, planet.id); // Achsneigung (wie Zeitmodell)
       carrier.add(spin);
       carrier.position.set(orbitR, 0, 0);
       carrier.rotation.y = 0;
@@ -647,11 +649,12 @@ export class SystemView3D {
       }
 
       // Monde auf eigenen Bahnen (Darstellung relativ zum Planetenradius).
-      const moons: Array<{ pivot: THREE.Group; speed: number }> = [];
+      const moons: Array<{ pivot: THREE.Group; speed: number; basePhase: number }> = [];
       planet.moons.forEach((m, mi) => {
         const mp = new THREE.Group();
         mp.rotation.x = 0.05 + mi * 0.08;
-        mp.rotation.y = mi * 2.1;
+        const basePhase = mi * 2.1;
+        mp.rotation.y = basePhase;
         spin.add(mp);
         const mr = moonSceneScale(m.radiusKm, planet.radiusKm) * (radius / 10);
         const morbit = moonSceneRadius(m.orbitKm) * (radius / 10);
@@ -671,7 +674,7 @@ export class SystemView3D {
           new THREE.BufferGeometry().setFromPoints(mpts),
           new THREE.LineBasicMaterial({ color: 0x9fb4d8, transparent: true, opacity: 0.25 }),
         ));
-        moons.push({ pivot: mp, speed: moonOrbitSpeed(m.orbitKm) });
+        moons.push({ pivot: mp, speed: moonOrbitSpeed(m.orbitKm), basePhase });
       });
 
       // Unsichtbare Trefferzone (kleine Planeten bleiben anklickbar).
@@ -867,20 +870,30 @@ export class SystemView3D {
     const dt = Math.max(0, Math.min(0.1, dtSec));
     this.elapsed += dt;
 
-    // Simulationszeit (10 Tage/Sekunde): läuft nur, während die Systemansicht
-    // sichtbar gerendert wird (show wird dann aufgerufen).
-    this.simDays += dt * SIM_DAYS_PER_SECOND;
+    // Globale Simulationszeit (Phase 1): Die Systemansicht liest dieselbe Uhr
+    // wie alle anderen Ansichten. Fehlt sie (Altaufruf), läuft eine lokale
+    // Ersatzuhr mit 10 Tagen/Sekunde weiter.
+    const hasGlobalTime = typeof p.simDays === 'number' && Number.isFinite(p.simDays);
+    if (hasGlobalTime) this.simDays = p.simDays as number;
+    else this.simDays += dt * SIM_DAYS_PER_SECOND;
 
     // Bahnbewegung wie in der Vorlage: Kepler-Position aus der Simulationszeit.
     // Der Carrier liegt direkt auf der Ellipse (keine reine Rotation mehr) —
-    // die Spin-Gruppe rotiert nur noch um die eigene Achse.
+    // die Spin-Gruppe rotiert nur noch um die eigene Achse. Rotation/Monde
+    // hängen bei globaler Zeit absolut von simDays ab (deterministisch).
     for (const e of this.entries.values()) {
       const pt = keplerOrbitPoint(e.orbitR, e.shape.eccentricity, e.shape.periapsis, e.shape.phase, this.simDays, e.periodDays);
       e.carrier.position.set(pt.x, 0, pt.z);
       e.carrier.rotation.y = 0;
-      e.spin.rotation.y += dt * 0.25;
-      if (e.clouds) e.clouds.rotation.y += dt * 0.09;
-      for (const m of e.moons) m.pivot.rotation.y += dt * m.speed;
+      if (hasGlobalTime) {
+        e.spin.rotation.y = this.simDays * 0.025;
+        if (e.clouds) e.clouds.rotation.y = this.simDays * 0.009;
+        for (const m of e.moons) m.pivot.rotation.y = m.basePhase + this.simDays * m.speed * 0.1;
+      } else {
+        e.spin.rotation.y += dt * 0.25;
+        if (e.clouds) e.clouds.rotation.y += dt * 0.09;
+        for (const m of e.moons) m.pivot.rotation.y += dt * m.speed;
+      }
     }
 
     // Auswahlring am gewählten Planeten; Hover-Ring darunter.

@@ -31,10 +31,16 @@ import { SystemView3D, planetTextureSeed } from './ui/systemView3d';
 import { loadTilesets } from './ui/tileset';
 import { decorForCell, hash01, landscapeProfile, type DecorKind } from './ui/landscape';
 import { levelLabel, topLevelForTile } from './ui/zlevels';
-import { arrowPanDelta, speedIntervalMs } from './ui/camera';
+import { arrowPanDelta } from './ui/camera';
 import { oreTierFor, ORE_TIER_LABELS_DE } from './ui/resources';
 import { refreshPlanetNetwork, planetRoutes, gateAnchors, runTradeDay, previewTradeDay, planetHasColonyCenter, type PlanetColony } from './planet/planetNetwork';
-import { hasRoadPath, advanceVehicleClock } from './ui/vehicles';
+import { hasRoadPath } from './ui/vehicles';
+import {
+  CLOCK_STEP_MS, newSimulationTime, advanceClock, advanceToNextDay,
+  clockWholeDay, planetLocalState, planetAxialTiltRad, planetRotationAngle,
+  latitudeFromWorldTile, longitudeFromWorldTile, formatLocalHour,
+  type PlanetLocalState,
+} from './time/simulationClock';
 import {
   classifyPlanetKind, computeZoneDemand, developZones, setZone, zoneAt, zoneDevelopmentHint,
   PLANET_FOOD_BUILDING, PLANET_ZONE_MODIFIERS, zoneList, ZONE_TYPES,
@@ -140,8 +146,7 @@ class App {
   private routeSourceCell: { x: number; y: number } | null = null;
   private hoverCell: { x: number; y: number } | null = null;
   private autoplay = false;
-  /** Anzeigezeit der Fahrzeuge/Shuttles; steht bei Pause still (s. advanceVehicleClock). */
-  private vehicleTimeSec = 0;
+  /** Fester Uhr-Takt der Simulation (Treiber für die globale Simulationszeit). */
   private autoTimer: number | null = null;
   private colonyMsg = '';
 
@@ -156,16 +161,11 @@ class App {
     this.refresh();
     // Oberflächen-Sheets laden; bis dahin zeichnen die Views Farbflächen.
     loadTilesets(() => this.draw());
-    // Animations-Schleife für Fahrzeuge/Shuttles (nur Welt-/Kolonieansicht, ~30 fps).
-    // Die Fahrzeug-Uhr läuft nur mit der Spielgeschwindigkeit (Pause = Stillstand).
+    // Animations-Schleife: zeichnet die aktiven Ansichten ~30 fps neu.
+    // Alle Bewegungen (Fahrzeuge, Planeten, Rotation, Monde) lesen die globale
+    // Simulationszeit; die Schleife selbst hat keine eigene Spielzeit mehr.
     let lastFrame = 0;
-    let lastAnimNow: number | null = null;
     const animLoop = (now: number): void => {
-      if (lastAnimNow !== null) {
-        const dt = Math.min(0.25, Math.max(0, (now - lastAnimNow) / 1000));
-        this.vehicleTimeSec = advanceVehicleClock(this.vehicleTimeSec, dt, this.speedLevel);
-      }
-      lastAnimNow = now;
       if ((this.view === 'colony' || this.view === 'world' || this.view === 'orbit' || this.view === 'system') && now - lastFrame > 33) {
         lastFrame = now;
         this.draw();
@@ -800,6 +800,67 @@ class App {
   private currentPlanetKind() {
     const planet = this.state.system.planets[this.state.selectedPlanetId ?? 0];
     return planet ? classifyPlanetKind(planet) : 'EARTH_LIKE' as const;
+  }
+
+  // ---------- Globale Simulationszeit (Phase 1) ----------
+
+  /** Kontinuierliche Simulationszeit in Standardtagen (einzige Quelle für alle Ansichten). */
+  private currentSimDays(): number {
+    return this.state.simTime?.days ?? 0;
+  }
+
+  /** Lokaler Zeit-/Klimazustand des markierten Planeten (Rotation + Orbit/Achsneigung). */
+  private planetTimeState(): PlanetLocalState | null {
+    const planet = this.state.system.planets[this.state.selectedPlanetId ?? 0];
+    if (!planet) return null;
+    const f = this.world?.fields;
+    const width = f?.width ?? 129;
+    const height = f?.height ?? 129;
+    let tileX = width / 2;
+    let tileY = height / 2;
+    const active = activeColony(this.state) ?? this.state.colonies[this.state.activeColonyIndex ?? 0];
+    if (active) {
+      tileX = active.local.parentTileX;
+      tileY = active.local.parentTileY;
+    } else if (this.selectedTile !== null && f) {
+      tileX = this.selectedTile % width;
+      tileY = Math.floor(this.selectedTile / width);
+    }
+    return planetLocalState({
+      seed: hashStringToUint32(this.state.systemSeed),
+      planetId: planet.id,
+      orbitAU: planet.orbitAU,
+      simDays: this.currentSimDays(),
+      longitudeFraction: longitudeFromWorldTile(tileX, width),
+      latitudeRad: latitudeFromWorldTile(tileY, height),
+    });
+  }
+
+  /** Topbar-Anzeige: globaler Tag, lokale Sonnenzeit (Tag/Nacht) und Jahreszeit. */
+  private updateClockDisplay(): void {
+    const tickEl = document.getElementById('res-tick');
+    if (tickEl) tickEl.textContent = String(clockWholeDay(this.currentSimDays()));
+    const planet = this.state.system.planets[this.state.selectedPlanetId ?? 0];
+    const st = this.planetTimeState();
+    const dayEl = document.getElementById('res-daytime');
+    if (dayEl) {
+      if (st && planet) {
+        dayEl.textContent = `${st.isDay ? '☀' : '🌙'} ${formatLocalHour(st.localHour)} · ${planet.name}`;
+        dayEl.title = `Lokale Sonnenzeit · Tageslicht ${Math.round(st.daylight * 100)} % · Rotationsdauer ${st.rotationPeriodDays.toFixed(1)} Tage`;
+      } else {
+        dayEl.textContent = '—';
+        dayEl.title = 'Lokale Sonnenzeit';
+      }
+    }
+    const seasonEl = document.getElementById('res-season');
+    if (seasonEl) {
+      if (st) {
+        seasonEl.textContent = `${st.seasonLabel} · Jahr ${st.year + 1} · Licht ×${st.seasonalFactor.toFixed(2)}`;
+        seasonEl.title = `Jahreszeit aus Umlaufbahn und Achsneigung (${(st.axialTiltRad * 180 / Math.PI).toFixed(1)}°)`;
+      } else {
+        seasonEl.textContent = '—';
+      }
+    }
   }
 
   private activeFoundingRequired(): BuildingType | null {
@@ -1517,6 +1578,10 @@ class App {
               <span class="k">Zufriedenheit</span><span class="v">${fs.satisfaction} %${fs.rationing ? ' (Notrationierung!)' : ''}</span>
                   <span class="k">Energie</span><span class="v">${e.used} verbraucht / ${e.produced} erzeugt (Netto ${e.net >= 0 ? '+' : ''}${e.net})</span>
               <span class="k">Tagesbilanz</span><span class="v">Erz ${bal.ore >= 0 ? '+' : ''}${Math.round(bal.ore * 10) / 10} · Güter ${bal.goods >= 0 ? '+' : ''}${Math.round(bal.goods * 10) / 10} · Nahrung ${bal.food >= 0 ? '+' : ''}${Math.round(bal.food * 10) / 10} · Energie ${bal.energy >= 0 ? '+' : ''}${bal.energy}</span>
+              ${(() => {
+                const ts = this.planetTimeState();
+                return ts ? `<span class="k">Zeit</span><span class="v">Tag ${clockWholeDay(this.currentSimDays())} · ${formatLocalHour(ts.localHour)} (${ts.isDay ? 'Tag' : 'Nacht'}) · ${ts.seasonLabel} · Jahr ${ts.year + 1} · Licht ×${ts.seasonalFactor.toFixed(2)}</span>` : '';
+              })()}
             </div>
             <h3>Bevölkerung &amp; Nahrungsversorgung</h3>
             <div class="kv">
@@ -1760,11 +1825,39 @@ class App {
     return this.state.colonies;
   }
 
+  /** „Nächster Tag“: globale Uhr auf die nächste Tagesgrenze stellen und einmal ticken. */
   private doTick(): void {
+    const next = advanceToNextDay(this.state.simTime ?? newSimulationTime(0));
+    this.state.simTime = next.time;
     const records = this.allColonies();
-    if (!records.length) return;
+    if (records.length) this.runDayTick(next.day);
+    this.updateResourceBar();
+    this.updateClockDisplay();
+    this.draw();
+  }
+
+  /**
+   * Ein fester Uhrschritt (alle 50 ms): verlängert die globale Zeit um
+   * `speedLevel × 0.05` Tage und tickt den Tages-Scheduler bei jeder
+   * überschrittenen Tagesgrenze — unabhängig von der aktiven Ansicht.
+   */
+  private onClockStep(): void {
+    if (this.speedLevel <= 0) return;
+    const cur = this.state.simTime ?? newSimulationTime(0);
+    const res = advanceClock(cur, this.speedLevel, 1);
+    this.state.simTime = res.time;
+    for (const day of res.dayBoundaries) this.runDayTick(day);
+    if (!res.dayBoundaries.length) this.updateClockDisplay();
+  }
+
+  /** Tages-Scheduler: Transporte, Kolonien, Zonen und Orbit-Nachschub für alle Kolonien. */
+  private runDayTick(day: number): void {
+    const records = this.allColonies();
+    if (!records.length) {
+      this.updateClockDisplay();
+      return;
+    }
     // 1) Transporte: Ankünfte → neue Sendungen (vor dem Tick).
-    const tickDay = Math.max(...records.map((r) => r.colony.tick)) + 1;
     const trade = runTradeDay(
       records.map((r) => ({ local: r.local, colony: r.colony })),
       this.state.shipments ?? [],
@@ -1811,8 +1904,9 @@ class App {
       : '';
     const activeTradeOre = trade.perColonyOre.get(activeTile) ?? 0;
     const activeTradeGoods = trade.perColonyGoods.get(activeTile) ?? 0;
-    this.colonyMsg = `Tag ${active?.colony.tick ?? tickDay}: ${records.length} Kolonie(n) — gesamt +${minedTotal} Erz, +${producedTotal} Güter${activeTradeOre !== 0 || activeTradeGoods !== 0 ? ` (diese: ${activeTradeOre >= 0 ? '+' : ''}${activeTradeOre} Erz, ${activeTradeGoods >= 0 ? '+' : ''}${activeTradeGoods} Güter Handel)` : ''}; ${connectedTotal} Gebäude verbunden.${flowTxt}`;
+    this.colonyMsg = `Tag ${day}: ${records.length} Kolonie(n) — gesamt +${minedTotal} Erz, +${producedTotal} Güter${activeTradeOre !== 0 || activeTradeGoods !== 0 ? ` (diese: ${activeTradeOre >= 0 ? '+' : ''}${activeTradeOre} Erz, ${activeTradeGoods >= 0 ? '+' : ''}${activeTradeGoods} Güter Handel)` : ''}; ${connectedTotal} Gebäude verbunden.${flowTxt}`;
     this.updateResourceBar();
+    this.updateClockDisplay();
     this.renderPanel();
     this.renderModal();
   }
@@ -1856,15 +1950,17 @@ class App {
     this.refresh();
   }
 
-  /** Spielgeschwindigkeit: 0 Pause, 1..3 = ×1/×2/×3 (Intervall 1000/500/250 ms). */
+  /** Spielgeschwindigkeit: 0 Pause, 1..3 = ×1/×2/×3 Tage pro Sekunde (Takt 50 ms). */
   private speedLevel = 0;
 
   private setSpeed(level: number): void {
     this.speedLevel = Math.min(3, Math.max(0, Math.round(level)));
     if (this.autoTimer !== null) { clearInterval(this.autoTimer); this.autoTimer = null; }
     this.autoplay = this.speedLevel > 0;
-    const ms = speedIntervalMs(this.speedLevel);
-    if (ms > 0) this.autoTimer = window.setInterval(() => this.doTick(), ms);
+    if (this.speedLevel > 0) {
+      this.autoTimer = window.setInterval(() => this.onClockStep(), CLOCK_STEP_MS);
+    }
+    this.updateClockDisplay();
     this.renderPanel();
     this.updateNav();
   }
@@ -1893,6 +1989,7 @@ class App {
   private refresh(): void {
     this.updateNav();
     this.updateResourceBar();
+    this.updateClockDisplay();
     this.draw();
     this.renderPanel();
     this.renderModal();
@@ -1929,18 +2026,21 @@ class App {
           hydrologyOverlay: this.hydrologyOverlay,
           colonyTile: this.state.colony ? (this.state.landingTileIndex ?? null) : null,
           planetColonies: this.planetColonies(),
-          timeSec: this.vehicleTimeSec,
+          timeSec: this.currentSimDays(),
         });
       }
     } else if (this.view === 'colony' && this.state.local) {
+      const timeState = this.planetTimeState();
       this.colonyView.draw(this.ctx, this.state.local, this.state.colony ?? null, {
         hoverCell: this.hoverCell, selectedTool: this.tool, showResourceOverlay: this.showResourceOverlay,
-        timeSec: this.vehicleTimeSec, routeSource: this.routeSourceCell,
+        timeSec: this.currentSimDays(), routeSource: this.routeSourceCell,
         colonyCenterExists: planetHasColonyCenter(this.state.colonies),
         foundingRequired: this.state.colony
           ? foundingRequiredFor(this.state.colony, planetHasColonyCenter(this.state.colonies))
           : null,
         pendingRotation: this.pendingRotation,
+        daylight: timeState?.daylight,
+        seasonalFactor: timeState?.seasonalFactor,
       });
     }
   }
@@ -2015,6 +2115,7 @@ class App {
         showLabels: this.systemShowLabels,
         showOrbits: this.systemShowOrbits,
         enlargedPlanets: this.systemEnlargedPlanets,
+        simDays: this.currentSimDays(),
       }, dt);
       return;
     }
@@ -2066,11 +2167,14 @@ class App {
       const stage = document.getElementById('stage');
       if (stage) this.orbit3d.resize(stage);
       const planet = this.state.system.planets[this.state.selectedPlanetId ?? 0];
+      const sysSeed = hashStringToUint32(this.state.systemSeed);
+      const pid = planet?.id ?? 0;
+      const simDays = this.currentSimDays();
       this.orbit3d.show({
-        planetId: planet?.id ?? 0,
+        planetId: pid,
         planetName: planet?.name ?? '',
         kind: this.currentPlanetKind(),
-        seed: planetTextureSeed(hashStringToUint32(this.state.systemSeed), planet?.id ?? 0),
+        seed: planetTextureSeed(sysSeed, pid),
         moons: planet?.moons ?? [],
         planetRadiusKm: planet?.radiusKm ?? 6371,
         structures: structuresForPlanet(this.state, planet?.id ?? 0),
@@ -2082,6 +2186,9 @@ class App {
           population: r.colony.population,
           width: this.world?.fields.width ?? 129, height: this.world?.fields.height ?? 129,
         })),
+        simDays,
+        rotationAngle: planetRotationAngle(sysSeed, pid, simDays),
+        axialTiltRad: planetAxialTiltRad(sysSeed, pid),
       }, dt);
       return;
     }
@@ -2182,7 +2289,11 @@ class App {
     };
     el<HTMLDivElement>('panel-content').innerHTML = `
       <h2>🛰 Orbit — ${planet?.name ?? 'Planet'}</h2>
-      <p>${PLANET_ZONE_MODIFIERS[kind].labelDe} · ${planet?.meanTempK ?? '?'} K · Gravitation ${planet?.gravity ?? '?'} g · Hydrologie ${planet?.hydrology ?? '?'}</p>
+      <p>${PLANET_ZONE_MODIFIERS[kind].labelDe} · ${planet?.meanTempK ?? '?'} K · Gravitation ${planet?.gravity ?? '?'} g · Hydrologie ${planet?.hydrology ?? '?'}
+      ${(() => {
+        const ts = this.planetTimeState();
+        return ts ? `<br>🕐 ${formatLocalHour(ts.localHour)} (${ts.isDay ? 'Tag' : 'Nacht'}) · ${ts.seasonLabel} · Jahr ${ts.year + 1} · Rotationsdauer ${ts.rotationPeriodDays.toFixed(1)} Tage` : '';
+      })()}</p>
       <div class="row">
         <button id="btn-goto-system">← Sonnensystem</button>
         <button id="btn-goto-world" class="primary" ${this.state.world ? '' : 'disabled'}>Zur Planetenoberfläche ↓</button>
@@ -2275,7 +2386,8 @@ class App {
     // Baumenu links nur in der Kolonieansicht; Kolonie-Pulldown oben bei ≥2 Kolonien.
     el<HTMLElement>('leftpanel').classList.toggle('hidden', this.view !== 'colony' && this.view !== 'world');
     document.getElementById('main')?.classList.toggle('colony-layout', this.view === 'colony');
-    document.getElementById('top-speed')?.classList.toggle('hidden', !this.state.colony);
+    // Globale Zeitsteuerung ist in allen Ansichten verfügbar (die Uhr läuft unabhängig davon).
+    document.getElementById('top-speed')?.classList.remove('hidden');
     document.querySelectorAll<HTMLButtonElement>('[data-top-speed]').forEach((btn) =>
       btn.classList.toggle('active', Number(btn.dataset.topSpeed) === this.speedLevel));
     document.getElementById('map-controls')?.classList.toggle('hidden', this.view !== 'colony');
@@ -2319,7 +2431,6 @@ class App {
     el('res-housing').textContent = String(housingCapacity(c));
     const freeEl = document.getElementById('res-free');
     if (freeEl) freeEl.textContent = String(staffingSummary(c).free);
-    el('res-tick').textContent = String(c.tick);
     const notifBtn = document.getElementById('btn-top-notifications');
     if (notifBtn) {
       const now = this.notificationsNow();
@@ -2608,6 +2719,10 @@ class App {
           <span class="k">Atmosphäre</span><span class="v">${planet?.atmosphere ?? '—'}</span>
           <span class="k">Hydrologie</span><span class="v">${planet?.hydrology ?? '—'} / 100</span>
           <span class="k">Tektonik</span><span class="v">${planet?.tectonicActivity ?? '—'} / 100</span>
+          ${(() => {
+            const ts = this.planetTimeState();
+            return ts ? `<span class="k">Jahreszeit</span><span class="v">${ts.seasonLabel} · ${formatLocalHour(ts.localHour)} (${ts.isDay ? 'Tag' : 'Nacht'})</span>` : '';
+          })()}
           <span class="k">Gravitation</span><span class="v">${planet?.gravity ?? '—'} g</span>
           <span class="k">Subregion</span><span class="v">${idx !== null ? `#${w.subregions[idx]}` : '—'}</span>
           <span class="k">Region</span><span class="v">${idx !== null ? (() => {
@@ -2953,6 +3068,22 @@ class App {
         Planet: ${zd.planetKind} · Energie ${zd.energyNet >= 0 ? '+' : ''}${zd.energyNet} · Nahrung ${zd.foodBalance >= 0 ? '+' : ''}${zd.foodBalance}/Tag<br>
         <small>Zonen über die Bauleiste unten (🏠 Kategorie 6) zeichnen, 🧹 hebt sie auf. Gebäude entstehen automatisch bei Nachfrage &amp; Versorgung.</small></p>
       </div>` : ''}
+      ${(() => {
+        const ts = this.planetTimeState();
+        if (!ts) return '';
+        const deg = (ts.axialTiltRad * 180) / Math.PI;
+        return `<div class="box">
+        <h3>ZEIT &amp; KLIMA</h3>
+        <div class="kv">
+          <span class="k">Lokale Sonnenzeit</span><span class="v">${ts.isDay ? '☀ Tag' : '🌙 Nacht'} · ${formatLocalHour(ts.localHour)} · Tageslicht ${Math.round(ts.daylight * 100)} %</span>
+          <span class="k">Jahreszeit</span><span class="v">${ts.seasonLabel} · Tag ${Math.round(ts.dayOfYear)} · Jahr ${ts.year + 1}</span>
+          <span class="k">Sonneneinstrahlung</span><span class="v">×${ts.seasonalFactor.toFixed(2)} · Achsneigung ${deg.toFixed(1)}°</span>
+          <span class="k">Rotationsdauer</span><span class="v">${ts.rotationPeriodDays.toFixed(1)} Tage</span>
+          <span class="k">Globale Zeit</span><span class="v">Tag ${clockWholeDay(this.currentSimDays())} (${this.speedLevel === 0 ? 'pausiert' : `×${this.speedLevel}`})</span>
+        </div>
+        <p><small>Tag/Nacht folgt der Planetenrotation, Jahreszeiten folgen Umlaufbahn (Kepler) und Achsneigung. Die Tönung der Karte zeigt Tageslicht und Jahreszeit.</small></p>
+      </div>`;
+      })()}
       <div class="box">
         <h3>NAHRUNGSVERSORGUNG</h3>
         <div class="kv">
