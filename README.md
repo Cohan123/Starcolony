@@ -269,7 +269,8 @@ dekompiliert** (kein Ghidra auf dem Analyserechner) und hier als klar
 gekennzeichneter, austauschbarer Ersatz (`ProvisionalMeshFieldGenerator`)
 hinter der `FieldGenerator`-Schnittstelle implementiert. Details und
 Entscheidungslage: [`docs/REA_GAPS.md`](docs/REA_GAPS.md),
-Architektur: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Architektur: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
+Save-Schema & Migrationen: [`docs/SAVE_SCHEMA.md`](docs/SAVE_SCHEMA.md).
 Erweiterungen nach der DF-Rejection (Welt-Validator mit garantierter
 Landeplatz-Prüfung, verfeinerte Landeignung, benannte Regionen, rein visuelle
 POIs, optionaler Höhenkarten-Import Variante A, lokale Ökologie; Bodenrouten

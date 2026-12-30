@@ -20,6 +20,24 @@ LocalMap + ColonyState ──► tickColony() (Mine→Erz, Fabrik→Güter nur b
 GameState ──► JSON (Download + localStorage), Laden ohne Neu-Würfelung
 ```
 
+## Systemgrenzen (Phase 0)
+
+Damit spätere Phasen nicht ineinander wachsen, gelten feste Zuständigkeiten:
+
+| Bereich | Verantwortung | Kernmodule |
+|---|---|---|
+| **Zeit** | Globale Simulationsuhr, Tag-/Nacht- und Jahreszeitenmodell, deterministischer Tages-Scheduler. Ansichten lesen die Uhr nur, sie besitzen keine eigene Spielzeit. | `src/time/*` (ab Phase 1), `src/save/savegame.ts` (`simTime`) |
+| **Welt** | Deterministische Erzeugung und Schichten der Planetenoberfläche (DF-Kern, Rejection, Biome, Hydrologie, Regionen, POIs, lokale Ökologie). Keine Spielzeit, kein UI-Zustand. | `src/worldgen/*`, `src/local/*`, `src/planet/*` |
+| **Kolonie** | Gebäude, Zonen, Personal, Produktion, Energie, Nahrung, Forschung; Zustandstransition ausschließlich über `tickColony`/`developZones` pro Tag. | `src/colony/*` |
+| **Verkehr** | Warensendungen und Tor-Routen zwischen Kolonien sowie orbitale Strukturen/Nachschub; wird vom Tages-Scheduler vor den Kolonien getickt. | `src/planet/planetNetwork.ts`, `src/orbit/orbital.ts` |
+| **Ereignisse** | Planetentypische Ereignisse, POI-Interaktionen und Chronik (ab Phase 3/10). Sie lesen Zeit/Welt und wirken über klar definierte Hooks auf Kolonien/Verkehr. | später `src/events/*`, `src/history/*` |
+| **Darstellung** | Canvas-/Three.js-Ansichten und Panels; rein lesend gegenüber Simulation, Eingaben werden über `src/main.ts` an die Kernmodule delegiert. | `src/ui/*`, `src/main.ts` |
+
+## Save-Schema & Migrationen
+
+Verbindliche Regeln, Pflicht-/Optionalfelder und alle bisherigen Migrationen
+stehen in [`docs/SAVE_SCHEMA.md`](SAVE_SCHEMA.md).
+
 ## Determinismus
 
 - Alles Zufällige kommt aus `Rng` (mulberry32) mit aus Seed-Strings
